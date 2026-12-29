@@ -21,6 +21,74 @@ from quant_agent.application.research.experiments import (
 )
 
 
+@pytest.mark.parametrize("cash", [10000, 10000.0, [0, [1, 0], 0], "bad", "0.001", "NaN"])
+def test_registration_checks_ledger_cash_before_data(tmp_path, cash):
+    path = make_fixture(tmp_path / "fixture")
+    manifest = json.loads(path.read_text())
+    manifest["initial_cash"] = cash
+    path.write_text(json.dumps(manifest))
+    Path(manifest["validation"]["path"]).unlink()
+    with pytest.raises(ValueError, match="initial cash"):
+        register(tmp_path / "registry.db", path)
+
+
+def test_fixed_account_also_requires_mainboard_policy(tmp_path):
+    path = make_fixture(tmp_path / "fixture")
+    manifest = json.loads(path.read_text())
+    manifest["policy"]["profiles"].pop("cn_mainboard")
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="mainboard"):
+        register(tmp_path / "registry.db", path)
+
+
+@pytest.mark.parametrize("collision", ["validation", "test", "missing", "journal", "hardlink"])
+def test_registry_cannot_open_or_overwrite_phase_artifacts(tmp_path, monkeypatch, collision):
+    path = make_fixture(tmp_path / "fixture")
+    manifest = json.loads(path.read_text())
+    registry = tmp_path / "registry.db"
+    if collision in ("validation", "test"):
+        registry = Path(manifest[collision]["path"])
+    elif collision == "hardlink":
+        os.link(manifest["test"]["path"], registry)
+    else:
+        manifest["test"]["path"] = str(registry) + ("-journal" if collision == "journal" else "")
+    path.write_text(json.dumps(manifest))
+    monkeypatch.setattr(
+        "quant_agent.application.research.controlled_loop.read_artifact",
+        lambda *_: pytest.fail("must reject before phase input"),
+    )
+    with pytest.raises(ValueError, match="separate"):
+        register(registry, path)
+    assert not (tmp_path / "research-loop-snapshots").exists()
+
+
+def test_status_rejects_locked_loser_even_with_complete_validation(tmp_path):
+    registry = tmp_path / "registry.db"
+    eid = register(registry, make_fixture(tmp_path / "fixture"))["experiment_id"]
+    loop = ResearchLoop(registry)
+    result = loop.validate(eid)
+    rejected = result["scientific_decision"]["candidates"][0]
+    assert rejected["verdict"] == "rejected"
+    loop.registry.lock_candidate(eid, rejected["candidate_id"])
+    with pytest.raises(ValueError, match="winner"):
+        loop.status(eid)
+
+
+@pytest.mark.parametrize("outcome", ["succeeded", "failed"])
+def test_status_rejects_unmanaged_test_even_with_reserved_id(tmp_path, outcome):
+    registry = tmp_path / "registry.db"
+    eid = register(registry, make_fixture(tmp_path / "fixture"))["experiment_id"]
+    loop = ResearchLoop(registry)
+    loop.validate(eid)
+    cid = loop.lock(eid)["candidate_id"]
+    aid = loop.attempt_id(eid, cid, "test")
+    loop.registry.begin(eid, cid, aid, "test")
+    assert loop.status(eid)["research_state"] == "test_consumed"
+    loop.registry.finish(aid, outcome, {})
+    with pytest.raises(ValueError, match="managed"):
+        loop.status(eid)
+
+
 @pytest.mark.parametrize(
     "mutation",
     ["split", "test_as_validation", "budget", "weights", "policy", "quantity", "features"],

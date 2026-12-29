@@ -5,12 +5,18 @@
 
 import hashlib
 import json
+from decimal import ROUND_DOWN, Decimal, localcontext
 from pathlib import Path
 
 import pytest
 from research_loop_fixture import make_fixture
 
 from quant_agent.application.research.controlled_loop import ResearchLoop, register
+from quant_agent.domain.research.decision import (
+    CandidateEvidence,
+    ScientificPolicy,
+    judge_candidate,
+)
 
 
 def prepare(tmp_path, *, losing=False, min_sessions=None):
@@ -44,10 +50,14 @@ def test_all_losing_candidates_stop_without_lock_or_test_consumption(tmp_path, m
     assert decision["verdict"] == "rejected"
     assert all(item["verdict"] == "rejected" for item in decision["candidates"])
     assert result["research_state"] == "stopped_no_eligible_candidate"
+    summary = result["behavior_summary"]
+    assert summary["status"] == "comparable" and summary["candidate_count"] == 3
 
     monkeypatch.setattr(ResearchLoop, "_evaluate", lambda *args: pytest.fail("worker rerun"))
     restarted = ResearchLoop(loop.registry.path)
-    for result in (restarted.validate(eid), restarted.lock(eid), restarted.test(eid)):
+    replay = restarted.validate(eid)
+    assert replay["behavior_summary"] == summary
+    for result in (replay, restarted.lock(eid), restarted.test(eid)):
         assert result["research_state"] == "stopped_no_eligible_candidate"
         assert result["scientific_decision"] == decision
         assert result["promotion_allowed"] is False
@@ -109,6 +119,13 @@ def test_cli_reports_scientific_stop_as_normal_completion(tmp_path, capsys):
         assert not captured.err
         result = json.loads(captured.out)
         assert result["research_state"] == "stopped_no_eligible_candidate"
+        if operation == "validate":
+            assert result["behavior_summary"]["status"] == "comparable"
+            assert result["decision_summary"]["status"] == "comparable"
+            assert result["decision_summary"]["layers"]["scores"]["distinct_paths"] == 3
+        else:
+            assert "behavior_summary" not in result
+            assert "decision_summary" not in result
     assert len(loop.registry.inspect(eid)["attempts"]) == 3
 
 
@@ -124,14 +141,6 @@ def test_cli_reports_scientific_stop_as_normal_completion(tmp_path, capsys):
     ],
 )
 def test_economic_and_coverage_boundaries(assets, baseline, sessions, fills, verdict, reason):
-    from decimal import Decimal
-
-    from quant_agent.domain.research.decision import (
-        CandidateEvidence,
-        ScientificPolicy,
-        judge_candidate,
-    )
-
     result = judge_candidate(
         CandidateEvidence("candidate", "scheme", sessions, fills, Decimal(assets)),
         initial_cash=Decimal("10000.00"),
@@ -140,6 +149,32 @@ def test_economic_and_coverage_boundaries(assets, baseline, sessions, fills, ver
     )
     assert result["verdict"] == verdict
     assert result["reasons"] == ([reason] if reason else [])
+
+
+@pytest.mark.parametrize(
+    "assets,baseline,profit,excess,verdict",
+    [
+        ("12354681.99", "9999.98", "12344681.99", "12344682.01", "eligible_for_locked_test"),
+        ("10000.01", "10000.00", "0.01", "0.01", "eligible_for_locked_test"),
+        ("10001.00", "10001.01", "1.00", "-0.01", "rejected"),
+    ],
+)
+def test_decision_replay_preserves_cents_under_low_precision(
+    assets, baseline, profit, excess, verdict
+):
+    evidence = CandidateEvidence("candidate", "scheme", 4, 1, Decimal(assets))
+    frozen = {
+        "initial_cash": Decimal("10000.00"),
+        "default_net_assets": Decimal(baseline),
+        "policy": ScientificPolicy("synthetic_economic_v1", 4, 1),
+    }
+    original = judge_candidate(evidence, **frozen)
+    assert original["verdict"] == verdict
+    assert original["metrics"]["net_profit"] == profit
+    assert original["metrics"]["excess_net_assets_vs_default"] == excess
+    # With these caller settings even a one-cent difference can round to zero.
+    with localcontext(prec=2, Emin=0, rounding=ROUND_DOWN):
+        assert judge_candidate(evidence, **frozen) == original
 
 
 @pytest.mark.parametrize("mutation", ["missing", "unknown", "version", "bool", "zero"])
