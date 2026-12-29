@@ -19,7 +19,7 @@ from pathlib import Path
 from quant_agent.application.research.daily import code_signature
 from quant_agent.domain.market.serialization import canonical_json, digest
 from quant_agent.domain.research.validation import configured_boundaries
-from quant_agent.infrastructure.persistence.snapshots import price_dataset_id, read_snapshot
+from quant_agent.infrastructure.persistence.snapshots import Frames, price_dataset_id, read_snapshot
 from quant_agent.runtime.paths import WORKSPACE_ROOT
 
 APP_ID = 0x51524531
@@ -278,7 +278,7 @@ class ExperimentRegistry:
             raise ValueError("corrupted experiment identity")
         return identity
 
-    def _check_runtime(self, identity):
+    def _check_runtime(self, identity: dict) -> Frames:
         if code_signature() != identity["code_id"] or _environment() != identity["environment"]:
             raise ValueError("frozen code or environment differs")
         path = Path(identity["snapshot_path"])
@@ -288,6 +288,7 @@ class ExperimentRegistry:
             or price_dataset_id(frames) != identity["price_dataset_id"]
         ):
             raise ValueError("frozen dataset differs")
+        return frames
 
     def add_candidate(self, eid, definition):
         if not isinstance(definition, dict) or not definition:
@@ -550,9 +551,16 @@ class ExperimentRegistry:
 
     def managed_result(self, eid: str, cid: str, attempt_id: str, phase: str) -> dict:
         """Read only completed, managed evidence for an exact immutable intent."""
+        details, _ = self.managed_result_with_snapshot(eid, cid, attempt_id, phase)
+        return details
+
+    def managed_result_with_snapshot(
+        self, eid: str, cid: str, attempt_id: str, phase: str
+    ) -> tuple[dict, Frames]:
+        """Reuse the snapshot already checked for this result, without reopening it."""
         with self.connection() as conn:
             identity = self._experiment(conn, eid)
-            self._check_runtime(identity)
+            frames = self._check_runtime(identity)
             row = conn.execute(
                 """SELECT r.outcome,r.result_json,r.elapsed_seconds,m.attempt_id AS managed
                    FROM experiment_attempts a
@@ -568,7 +576,7 @@ class ExperimentRegistry:
             or row["elapsed_seconds"] > identity["budget"]["max_attempt_seconds"]
         ):
             raise ValueError("successful managed evidence within budget required")
-        return json.loads(row["result_json"])
+        return json.loads(row["result_json"]), frames
 
     def inspect(self, eid):
         with self.connection() as conn:

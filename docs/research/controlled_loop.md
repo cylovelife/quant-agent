@@ -8,7 +8,7 @@
 
 ```bash
 python tests/offline_research_loop.py --output reports/research-loop-demo
-python -m pytest -q tests/test_research_decision.py tests/test_research_loop.py tests/test_research_loop_gates.py tests/test_research_experiments.py tests/test_temporal_validation.py
+python -m pytest -q tests/test_research_behavior.py tests/test_research_decision.py tests/test_research_loop.py tests/test_research_loop_gates.py tests/test_research_experiments.py tests/test_temporal_validation.py
 ```
 
 输出目录必须不存在。示例生成两份构造阶段文件、manifest、独立实验库、五个阶段请求和回执、summary.json。它走真正 CLI 和子进程账户评估；临时账户账本自动清理，逐笔订单、每日现金/持仓/估值及费用保留在实验结果中。
@@ -20,6 +20,71 @@ python -m pytest -q tests/test_research_decision.py tests/test_research_loop.py 
 ```
 
 后续将 `manifest` 换成 `experiment_id`，依次执行 `validate`、`lock`、`test`；`status` 只读。路径相对请求文件，manifest 内路径相对 manifest 文件。CLI 执行失败退出码为 2，包括回读已失败测试；科学判定停止为正常完成（退出码 0），调用方必须检查 `research_state`，不能仅凭退出码推进。`status` 返回结果中的 JSON 字段供审计，不触发执行。
+
+## 验证期交易路径对照（2026-12-29）
+
+查看 `validate-receipt.json` 顶层的 `behavior_summary`，可以定位各候选相对冻结 `default` 首次出现差异的交易日。示例中三个权重方案只产生两条日终持仓路径。8 月 4 日，`quality_first` 买入 100 股 600001，另两组买入 100 股 600002。当天三组净资产均为 9998.99 元，8 月 5 日净资产才首次分歧。
+
+下面摘录构造回执中的两个层次和一个候选。完整回执包含四层以及全部候选，保留经济筛查未通过的方案。
+
+```json
+{
+  "version": 1,
+  "phase": "validation",
+  "evidence_kind": "synthetic",
+  "status": "comparable",
+  "baseline": {
+    "scheme": "default",
+    "candidate_id": "63cc944d5e0947f72742dcc6d50ce5b5929ef38bd9a3297215b780856328571d"
+  },
+  "candidate_count": 3,
+  "layers": {
+    "positions": {
+      "distinct_paths": 2,
+      "groups": [["default", "valuation_first"], ["quality_first"]],
+      "first_difference_vs_default": {"default": null, "quality_first": "2026-08-04", "valuation_first": null}
+    },
+    "net_assets": {
+      "distinct_paths": 2,
+      "groups": [["default", "valuation_first"], ["quality_first"]],
+      "first_difference_vs_default": {"default": null, "quality_first": "2026-08-05", "valuation_first": null}
+    }
+  },
+  "candidates": [{
+    "scheme": "quality_first",
+    "candidate_id": "e692e49d0e1d9b380af200a8984bc0d3df02a0c78b7946fbfb7e13538b734870",
+    "end_net_assets": "10018.99",
+    "excess_net_assets_vs_default": "40.00",
+    "mean_close_exposure": "0.07680550",
+    "peak_close_exposure": "0.10330383",
+    "flat_days": 1,
+    "order_counts": {"filled": 1, "unfilled": 0, "rejected": 0},
+    "fees": "5.01",
+    "slippage_cost": "1.00",
+    "turnover_over_initial_cash": "0.1011"
+  }]
+}
+```
+
+每层的 `distinct_paths` 统计全期不同路径数，`groups` 按声明顺序分组，包含单独成组的候选。`first_difference_vs_default` 按候选列出首次差异日，`null` 表示该层全期一致。原始逐笔记录与逐日曲线仍在 `validation[].details.accounts[0]`。
+
+| 层 | 比较口径 |
+|---|---|
+| `submitted_orders` | 按执行日和同日实际提交顺序比较信号日、市场、证券、方向、请求数量和限价。保留拒单、未成交和无单日，忽略流水号、耗时及重放标志。 |
+| `execution_results` | 按相同顺序比较市场、证券、方向、状态、原因、成交数量、价格、成交额、分项费用与滑点。不同限价的请求可能产生相同的拒单结果。 |
+| `positions` | 逐日按市场、证券排序后比较总股数，保留空仓日。相同数量不保证现金或可卖批次相同。 |
+| `net_assets` | 逐日比较现金加 raw 收盘市值。期末不假设平仓，同终值也可能有不同路径。 |
+
+金额用 `Decimal` 核算，输出以元为单位、保留两位小数。`end_net_assets` 是期末净资产，`excess_net_assets_vs_default` 是该值减去 default 期末净资产。`fees` 与 `slippage_cost` 已通过费用与成交价反映在净资产中，不再扣减。`turnover_over_initial_cash` 为买卖双边成交额之和除以冻结本金。
+
+仓位按每日收盘市值除以当日净资产计算。`mean_close_exposure` 为含首天空仓的全期等权均值，`peak_close_exposure` 为峰值，均为比例，保留八位小数。`flat_days` 统计日终空仓天数。`order_counts` 分开统计成交、未成交和拒单。
+
+### 证据与失败边界
+
+- 仅 `validate` 在全体验证通过受控校验并完成原科学判定后附加摘要。`stopped_no_eligible_candidate` 也可查看。摘要不写入 worker 结果，不参与排序、平分处理、锁定或测试，不增加尝试。`status`、`lock`、`test` 的返回字段不变。
+- 复用登记快照校验时已读到的验证交易日，逐一核对完整曲线。策略协议与代码由原登记校验，账户须与冻结候选一一对应。来源、身份、计算、代码、数据或预算门禁失败仍按原逻辑拒绝。新源码改变指纹，复现实验需新建登记，不改写旧记录。
+- 仅诊断证据缺失或不一致时返回 `status=not_comparable` 和 `reason`，能定位候选时附 `scheme`，不输出部分分组或填零的指标。例如日期缺失或重复为 `calendar_mismatch`，净资产为零为 `nonpositive_net_assets`，缺持仓明细为 `missing_field:positions`。本金、核对状态、执行版本和政策、raw 口径及费用也须一致。原科学裁决保留。
+- 构造对照只描述已提交的请求、执行和账户结果。无订单不能推断主动空仓，当前回执无法区分因子排名、目标和未提交原因。后续应在实际决策点按版本记录这些信息。重放不增加独立样本，`promotion_allowed=false`、`independent_new_samples=0`、账户 `total_return=null` 继续生效。
 
 ## 构造实验科学判定（2026-11-13）
 

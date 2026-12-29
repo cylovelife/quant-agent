@@ -44,10 +44,14 @@ def test_all_losing_candidates_stop_without_lock_or_test_consumption(tmp_path, m
     assert decision["verdict"] == "rejected"
     assert all(item["verdict"] == "rejected" for item in decision["candidates"])
     assert result["research_state"] == "stopped_no_eligible_candidate"
+    summary = result["behavior_summary"]
+    assert summary["status"] == "comparable" and summary["candidate_count"] == 3
 
     monkeypatch.setattr(ResearchLoop, "_evaluate", lambda *args: pytest.fail("worker rerun"))
     restarted = ResearchLoop(loop.registry.path)
-    for result in (restarted.validate(eid), restarted.lock(eid), restarted.test(eid)):
+    replay = restarted.validate(eid)
+    assert replay["behavior_summary"] == summary
+    for result in (replay, restarted.lock(eid), restarted.test(eid)):
         assert result["research_state"] == "stopped_no_eligible_candidate"
         assert result["scientific_decision"] == decision
         assert result["promotion_allowed"] is False
@@ -109,6 +113,10 @@ def test_cli_reports_scientific_stop_as_normal_completion(tmp_path, capsys):
         assert not captured.err
         result = json.loads(captured.out)
         assert result["research_state"] == "stopped_no_eligible_candidate"
+        if operation == "validate":
+            assert result["behavior_summary"]["status"] == "comparable"
+        else:
+            assert "behavior_summary" not in result
     assert len(loop.registry.inspect(eid)["attempts"]) == 3
 
 

@@ -23,6 +23,7 @@ from quant_agent.application.research.experiments import (
 from quant_agent.application.research.loop_data import check_phase, read_artifact, snapshot_frames
 from quant_agent.application.research.model_selection import FACTORS_CORE, LONG_SCHEMES
 from quant_agent.domain.market.serialization import canonical_json, digest
+from quant_agent.domain.research.behavior import summarize_behavior
 from quant_agent.domain.research.decision import (
     CandidateEvidence,
     ScientificPolicy,
@@ -260,16 +261,22 @@ class ResearchLoop:
             results.append(result)
             if result["outcome"] != "succeeded":
                 raise ValueError("previous validation failed; no automatic retry")
-            self.registry.managed_result(
+            _, frames = self.registry.managed_result_with_snapshot(
                 eid, cid, self.attempt_id(eid, cid, "validation"), "validation"
             )
-        review, _ = self._validation_review(eid)
+        # Registration requires every instrument on every validation session.
+        # Anchor even identical, jointly truncated account curves to that calendar.
+        sessions = tuple(next(iter(frames.values()))["date"].dt.strftime("%Y-%m-%d"))
+        review, _ = self._validation_review(eid, behavior_sessions=sessions)
         return {"validation": results, **review}
 
-    def _validation_review(self, eid: str) -> tuple[dict, tuple[str, dict] | None]:
+    def _validation_review(
+        self, eid: str, *, behavior_sessions: tuple[str, ...] | None = None
+    ) -> tuple[dict, tuple[str, dict] | None]:
         """Derive a decision from immutable managed validation evidence only."""
-        _, protocol, definitions = self._context(eid)
+        state, protocol, definitions = self._context(eid)
         evidence = []
+        accounts = []
         for definition in definitions:
             cid = digest(canonical_json(definition))
             result = self.registry.managed_result(
@@ -281,7 +288,16 @@ class ResearchLoop:
                 protocol["validation"]["sha256"],
             ) or result.get("candidates") != [definition]:
                 raise ValueError("managed validation differs from frozen intent")
-            account = result["accounts"][0]
+            reported = result.get("accounts")
+            if (
+                not isinstance(reported, list)
+                or len(reported) != 1
+                or not isinstance(reported[0], dict)
+                or reported[0].get("scheme") != definition["scheme"]
+            ):
+                raise ValueError("managed validation account differs from frozen candidate")
+            account = reported[0]
+            accounts.append(account)
             score = Decimal(account["net_assets"])
             if not score.is_finite():
                 raise ValueError("nonfinite validation score")
@@ -333,10 +349,17 @@ class ResearchLoop:
             "promotion_allowed": False,
             "independent_new_samples": 0,
         }
-        if not eligible:
-            return review, None
-        _, cid, definition = max(eligible, key=lambda item: item[0])
-        return review, (cid, definition)
+        winner = max(eligible, key=lambda item: item[0])[1:] if eligible else None
+        if behavior_sessions is not None:
+            review["behavior_summary"] = summarize_behavior(
+                evidence,
+                accounts,
+                sessions=behavior_sessions,
+                initial_cash=Decimal(protocol["initial_cash"]),
+                policy_id=state["identity"]["cost"]["policy_id"],
+                policy_version=protocol["policy"]["version"],
+            )
+        return review, winner
 
     def status(self, eid: str) -> dict:
         state = self.registry.inspect(eid)

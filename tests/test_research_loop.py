@@ -31,9 +31,11 @@ def test_complete_loop_locks_validation_winner_and_replays_test(tmp_path, monkey
     assert len(results["validation"]) == 3
     selected = loop.lock(eid)
     assert selected["scheme"] == "quality_first"
+    assert "behavior_summary" not in selected
     sealed.rename(test_path)
     outcome = loop.test(eid)
     detail = outcome["details"]
+    assert "behavior_summary" not in outcome and "behavior_summary" not in detail
     assert detail["promotion_allowed"] is False
     assert detail["independent_new_samples"] == 0
     account = detail["selected"]
@@ -89,6 +91,8 @@ def test_manual_validation_cannot_lock(tmp_path):
         loop.registry.finish(
             loop.attempt_id(eid, cid, "validation"), "succeeded", {"net_assets": "999999"}
         )
+    with pytest.raises(ValueError, match="managed"):
+        loop.validate(eid)
     with pytest.raises(ValueError, match="managed"):
         loop.lock(eid)
 
