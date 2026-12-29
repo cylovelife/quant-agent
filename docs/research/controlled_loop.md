@@ -8,7 +8,7 @@
 
 ```bash
 python tests/offline_research_loop.py --output reports/research-loop-demo
-python -m pytest -q tests/test_research_behavior.py tests/test_research_decision.py tests/test_research_loop.py tests/test_research_loop_gates.py tests/test_research_experiments.py tests/test_temporal_validation.py
+python -m pytest -q tests/test_research_trace.py tests/test_research_insufficient_data.py tests/test_research_behavior.py tests/test_research_decision.py tests/test_research_loop.py tests/test_research_loop_gates.py tests/test_research_experiments.py tests/test_temporal_validation.py
 ```
 
 输出目录必须不存在。示例生成两份构造阶段文件、manifest、独立实验库、五个阶段请求和回执、summary.json。它走真正 CLI 和子进程账户评估；临时账户账本自动清理，逐笔订单、每日现金/持仓/估值及费用保留在实验结果中。
@@ -20,6 +20,61 @@ python -m pytest -q tests/test_research_behavior.py tests/test_research_decision
 ```
 
 后续将 `manifest` 换成 `experiment_id`，依次执行 `validate`、`lock`、`test`；`status` 只读。路径相对请求文件，manifest 内路径相对 manifest 文件。CLI 执行失败退出码为 2，包括回读已失败测试；科学判定停止为正常完成（退出码 0），调用方必须检查 `research_state`，不能仅凭退出码推进。`status` 返回结果中的 JSON 字段供审计，不触发执行。
+
+## 从收盘决策追到次日成交（第二轮，2026-12-29）
+
+先看 `validate-receipt.json` 的 `decision_summary.layers`，再看 `behavior_summary.layers`。两者都与冻结的 `default` 对照。前者按**信号日**定位收盘决策差异，后者按**执行日和估值日**定位实际结果差异。两组日期沿用声明的交易日历，不能自行加一个自然日。
+
+在四日构造示例中，`valuation_first` 改变了分数，排名和交易却始终与 default 相同。下表列出各层 `first_difference_vs_default` 的实际结果。
+
+| 比较层 | 路径数 | quality_first | valuation_first |
+|---|---:|---|---|
+| 评分 `scores` | 3 | 08-03 | 08-03 |
+| 完整排名 `rankings` | 2 | 08-03 | 无差异 |
+| 目标 `targets` | 2 | 08-03 | 无差异 |
+| 计划订单 `planned_orders` | 2 | 08-03 | 无差异 |
+| 实际提交 `submitted_orders` | 2 | 08-04 | 无差异 |
+| 执行结果 `execution_results` | 2 | 08-04 | 无差异 |
+| 日终持仓 `positions` | 2 | 08-04 | 无差异 |
+| 日终净资产 `net_assets` | 2 | 08-05 | 无差异 |
+
+### 逐日记录
+
+新账户回执标识为 `result_version=2`。验证账户位于 `validation[].details.accounts[0]`，一次性构造测试的账户位于 `details.selected` 和 `details.default_baseline`。各账户独立保留 `decision_trace`，不跨阶段继承。输入协议仍为 `synthetic_long_weights_v1`。
+
+- `factor_version=synthetic_long_factors_v1` 标识构造五维因子的字段及可见时间约定。`scoring_version=long_weight_score_v1` 标识原有评分规则。`weights` 保留冻结候选的完整权重，实际只使用质量、成长、现金流、资产负债和估值的正权重并归一化，排除 macro。版本名描述计算口径，具体输入和代码身份由原登记与阶段摘要固定。
+- `sessions[]` 每个执行日一项。`execution_date` 是开盘处理日，`decision.signal_date` 是前一交易日，`decision.cutoff` 是该日收盘。首日开盘仅观察，`decision=null`。首日收盘的信号在第二项中，末日收盘后没有下一开盘，不追加虚构决策。
+- `decision.ranking[]` 保留全池 `market`、`code`、`known_at`、`factors`、实际浮点评分 `score` 和从 1 开始的 `rank`。分数降序，同分按代码升序。评分路径按证券对齐，保留浮点末位差异。排名路径只比较证券次序。即便排名变化，第一名也可能不变。
+- `decision.target` 为第一名和目标 100 股。`decision.planned_orders` 按前一日实际持仓先卖后买，不提前使用次日开盘价、停牌、容量或成交结果。目标已持有时仍保留评分、排名和目标，计划为空。
+- `submissions[]` 逐项对应当日计划。`plan_index` 指向当日计划，`order_index` 指向账户全期 `orders`，均从 0 开始。已提交的拒单和未成交单有实际索引，原因查对应订单。跳过的计划使用 `order_index=null` 并填写 `not_submitted_reason`。
+
+下例摘自换仓反例的开盘处理结果。08-04 收盘已计划卖 600001 再买 600002。08-05 原持仓停牌，卖单提交后未成交，实际仍有持仓，因此买单未提交。
+
+```json
+{
+  "execution_date": "2026-08-05",
+  "submissions": [
+    {"plan_index": 0, "order_index": 1, "not_submitted_reason": null},
+    {"plan_index": 1, "order_index": null, "not_submitted_reason": "position_not_closed"}
+  ],
+  "action": "unable_to_trade",
+  "reason": "suspended"
+}
+```
+
+| 当日处理结果 | 含义 |
+|---|---|
+| `observe` | 阶段首日，没有上一个可用信号日。 |
+| `hold` | 目标已持有，无需提交订单。 |
+| `traded` | 计划订单全部成交。 |
+| `unable_to_trade` | 有计划，未成交任何一笔，保留拒单或未成交原因。 |
+| `partially_executed` | 多笔计划中仅部分订单成交，例如已卖出但买入容量为零。单张订单仍遵守全部成交或不成交规则。 |
+
+### 数据不足与旧回执
+
+缺少必要因子、因子在截止时点不可见或订单所需开盘容量未知，按 `InsufficientDataError` 拒绝，CLI 退出 2。登记前发现缺项不创建试验。运行中发现缺项则保留失败尝试，回读不重试，测试机会依原规则消耗。已知容量为零会产生已提交的未成交单。数据不足不会被记录为观察、持有或主动空仓，也与科学筛查的 `insufficient_evidence` 分开。
+
+仅 `validate` 生成 `decision_summary.version=1`，不重跑评分或撮合，且不参与科学判定和锁定。旧账户缺少记录、版本不支持或缺必要字段时，新摘要标记 `unknown`。已记录内容与日历、候选权重、共同因子、目标或提交索引冲突时标记 `not_comparable`。两种情况均给出原因，不生成虚假的一致分组。旧记录不补写，原有代码漂移门禁仍生效。只有完整可比的路径才用 `null` 表示全期无差异。
 
 ## 验证期交易路径对照（2026-12-29）
 
@@ -81,10 +136,10 @@ python -m pytest -q tests/test_research_behavior.py tests/test_research_decision
 
 ### 证据与失败边界
 
-- 仅 `validate` 在全体验证通过受控校验并完成原科学判定后附加摘要。`stopped_no_eligible_candidate` 也可查看。摘要不写入 worker 结果，不参与排序、平分处理、锁定或测试，不增加尝试。`status`、`lock`、`test` 的返回字段不变。
+- 仅 `validate` 在全体验证通过受控校验并完成原科学判定后附加摘要。`stopped_no_eligible_candidate` 也可查看。两份对照摘要不写入 worker 结果，不参与排序、平分处理、锁定或测试，不增加尝试。`status`、`lock`、`test` 不附加对照摘要。
 - 复用登记快照校验时已读到的验证交易日，逐一核对完整曲线。策略协议与代码由原登记校验，账户须与冻结候选一一对应。来源、身份、计算、代码、数据或预算门禁失败仍按原逻辑拒绝。新源码改变指纹，复现实验需新建登记，不改写旧记录。
 - 仅诊断证据缺失或不一致时返回 `status=not_comparable` 和 `reason`，能定位候选时附 `scheme`，不输出部分分组或填零的指标。例如日期缺失或重复为 `calendar_mismatch`，净资产为零为 `nonpositive_net_assets`，缺持仓明细为 `missing_field:positions`。本金、核对状态、执行版本和政策、raw 口径及费用也须一致。原科学裁决保留。
-- 构造对照只描述已提交的请求、执行和账户结果。无订单不能推断主动空仓，当前回执无法区分因子排名、目标和未提交原因。后续应在实际决策点按版本记录这些信息。重放不增加独立样本，`promotion_allowed=false`、`independent_new_samples=0`、账户 `total_return=null` 继续生效。
+- `behavior_summary` 只描述已提交的请求、执行和账户结果。无订单不能推断主动空仓，需核对该日的 `decision_trace`。重放不增加独立样本，`promotion_allowed=false`、`independent_new_samples=0`、账户 `total_return=null` 继续生效。
 
 ## 构造实验科学判定（2026-11-13）
 

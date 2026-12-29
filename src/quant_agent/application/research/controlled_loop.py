@@ -20,7 +20,12 @@ from quant_agent.application.research.experiments import (
     CONTROLLED_FORMAT,
     ExperimentRegistry,
 )
-from quant_agent.application.research.loop_data import check_phase, read_artifact, snapshot_frames
+from quant_agent.application.research.loop_data import (
+    InsufficientDataError,
+    check_phase,
+    read_artifact,
+    snapshot_frames,
+)
 from quant_agent.application.research.model_selection import FACTORS_CORE, LONG_SCHEMES
 from quant_agent.domain.market.serialization import canonical_json, digest
 from quant_agent.domain.research.behavior import summarize_behavior
@@ -29,6 +34,7 @@ from quant_agent.domain.research.decision import (
     ScientificPolicy,
     judge_candidate,
 )
+from quant_agent.domain.research.decision_trace import TARGET_QUANTITY, summarize_decisions
 from quant_agent.domain.research.validation import configured_boundaries
 from quant_agent.domain.trading.execution import policy_from_definition
 from quant_agent.infrastructure.persistence.snapshots import publish_snapshot
@@ -105,7 +111,7 @@ def _spec(manifest: dict, instruments: list[dict]) -> dict:
             "instruments": instruments,
             "selection": "eligible_then_max_validation_net_assets_then_declared_order",
             "top_k": 1,
-            "quantity": 100,
+            "quantity": TARGET_QUANTITY,
         },
         "features": FACTORS_CORE,
         "label": {
@@ -234,7 +240,10 @@ class ResearchLoop:
             )
         result = json.loads(completed.stdout)
         if completed.returncode:
-            raise ValueError("phase worker failed: " + result.get("error", "unknown error"))
+            message = "phase worker failed: " + result.get("error", "unknown error")
+            if result.get("error_type") == InsufficientDataError.__name__:
+                raise InsufficientDataError(message)
+            raise ValueError(message)
         return {
             **result,
             "protocol": FORMAT,
@@ -260,6 +269,11 @@ class ResearchLoop:
             )
             results.append(result)
             if result["outcome"] != "succeeded":
+                if result["details"].get("error_type") == InsufficientDataError.__name__:
+                    raise InsufficientDataError(
+                        "previous validation failed; no automatic retry: "
+                        + result["details"]["error"]
+                    )
                 raise ValueError("previous validation failed; no automatic retry")
             _, frames = self.registry.managed_result_with_snapshot(
                 eid, cid, self.attempt_id(eid, cid, "validation"), "validation"
@@ -358,6 +372,14 @@ class ResearchLoop:
                 initial_cash=Decimal(protocol["initial_cash"]),
                 policy_id=state["identity"]["cost"]["policy_id"],
                 policy_version=protocol["policy"]["version"],
+            )
+            review["decision_summary"] = summarize_decisions(
+                definitions,
+                accounts,
+                sessions=behavior_sessions,
+                universe={(market, code) for market, code, _ in state["identity"]["universe"]},
+                factors=set(state["identity"]["features"]),
+                behavior=review["behavior_summary"],
             )
         return review, winner
 

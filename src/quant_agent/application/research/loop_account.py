@@ -12,7 +12,16 @@ from tempfile import TemporaryDirectory
 import pandas as pd
 
 from quant_agent.application.paper.ledger import PaperLedger
+from quant_agent.application.research.loop_data import InsufficientDataError, require_factors
 from quant_agent.application.research.model_selection import long_weight_score
+from quant_agent.domain.research.decision_trace import (
+    FACTOR_VERSION,
+    RESULT_VERSION,
+    SCORING_VERSION,
+    TARGET_QUANTITY,
+    plan_orders,
+    session_outcome,
+)
 from quant_agent.domain.trading.execution import (
     Instrument,
     OpenQuote,
@@ -20,6 +29,38 @@ from quant_agent.domain.trading.execution import (
     SessionFacts,
     policy_from_definition,
 )
+
+
+def _close_decision(
+    day: str, observations: dict[str, dict], positions: list[dict], weights: dict
+) -> dict:
+    """Use only the signal session. The recorded ranking is the one we trade."""
+    panel = pd.DataFrame(
+        [{"code": code, **require_factors(row)} for code, row in sorted(observations.items())]
+    )
+    panel["score"] = long_weight_score(panel, weights)
+    ranked = panel.sort_values(["score", "code"], ascending=[False, True])
+    ranking = [
+        {
+            "rank": rank,
+            "market": "cn",
+            "code": code,
+            "known_at": observations[code]["known_at"],
+            "factors": dict(observations[code]["factors"]),
+            "score": score,
+        }
+        for rank, (code, score) in enumerate(
+            ranked[["code", "score"]].itertuples(index=False, name=None), 1
+        )
+    ]
+    target = {"market": "cn", "code": ranking[0]["code"], "quantity": TARGET_QUANTITY}
+    return {
+        "signal_date": day,
+        "cutoff": day + "@close",
+        "ranking": ranking,
+        "target": target,
+        "planned_orders": plan_orders(positions, target),
+    }
 
 
 def evaluate_account(
@@ -30,7 +71,7 @@ def evaluate_account(
     rows = {(row["date"], row["code"]): row for row in data["rows"]}
     dates = data["sessions"]
     policy = policy_from_definition(policy_definition)
-    orders, curve = [], []
+    orders, curve, sessions = [], [], []
     peak = Decimal(initial_cash)
     drawdown = Decimal(0)
     turnover_notional = Decimal(0)
@@ -39,33 +80,29 @@ def evaluate_account(
         ledger = PaperLedger.create(Path(directory) / "account.db")
         ledger.create_account("research", initial_cash, dates[0], policy)
         for index, day in enumerate(dates):
+            decision = None
+            submissions = []
+            first_order = len(orders)
             if index:
                 previous = dates[index - 1]
-                panel = pd.DataFrame(
-                    [
-                        {"code": code, **rows[(previous, code)]["factors"]}
-                        for code in sorted(instruments)
-                    ]
+                decision = _close_decision(
+                    previous,
+                    {code: rows[(previous, code)] for code in instruments},
+                    ledger.snapshot("research")["positions"],
+                    candidate["weights"],
                 )
-                panel["score"] = long_weight_score(panel, candidate["weights"])
-                target = panel.sort_values(["score", "code"], ascending=[False, True]).iloc[0][
-                    "code"
-                ]
-                state = ledger.snapshot("research")
-                holdings = {
-                    position["code"]: position["quantity"] for position in state["positions"]
-                }
-                intents = [
-                    (code, "sell", quantity)
-                    for code, quantity in sorted(holdings.items())
-                    if code != target
-                ]
-                if target not in holdings:
-                    intents.append((target, "buy", 100))
-                for code, side, quantity in intents:
+                for plan_index, intent in enumerate(decision["planned_orders"]):
+                    code, side = intent["code"], intent["side"]
                     # A suspended/limited exit must not turn a one-position policy
                     # into two positions. The actual ledger, not planned sales, wins.
                     if side == "buy" and ledger.snapshot("research")["positions"]:
+                        submissions.append(
+                            {
+                                "plan_index": plan_index,
+                                "order_index": None,
+                                "not_submitted_reason": "position_not_closed",
+                            }
+                        )
                         continue
                     row = rows[(day, code)]
                     quote = OpenQuote(
@@ -79,13 +116,45 @@ def evaluate_account(
                         data_version="synthetic_phase_v1",
                         facts=SessionFacts(**row["facts"]),
                     )
-                    order = Order(f"{day}:{side}:{code}", "cn", code, side, quantity, previous, day)
+                    order = Order(
+                        order_id=f"{day}:{side}:{code}",
+                        signal_date=previous,
+                        execution_date=day,
+                        **intent,
+                    )
                     result = ledger.execute("research", order, instruments[code], quote)
                     if result["status"] == "unavailable":
-                        raise ValueError("account execution unavailable: " + result["reason"])
+                        reason = result["reason"]
+                        message = f"account execution unavailable: {reason} ({day} {code} {side})"
+                        if reason in {
+                            "session_source_missing",
+                            "future_session_facts",
+                            "trading_status_unknown",
+                            "price_limits_unknown",
+                            "opening_liquidity_unknown",
+                        }:
+                            raise InsufficientDataError(message)
+                        raise ValueError(message)
+                    submissions.append(
+                        {
+                            "plan_index": plan_index,
+                            "order_index": len(orders),
+                            "not_submitted_reason": None,
+                        }
+                    )
                     orders.append(result)
                     turnover_notional += Decimal(result["notional"])
                     slippage += Decimal(result["slippage_cost"])
+            action, reason = session_outcome(decision, orders[first_order:])
+            sessions.append(
+                {
+                    "execution_date": day,
+                    "decision": decision,
+                    "submissions": submissions,
+                    "action": action,
+                    "reason": reason,
+                }
+            )
             state = ledger.snapshot("research")
             market_value = sum(
                 (
@@ -108,6 +177,13 @@ def evaluate_account(
                 }
             )
     return {
+        "result_version": RESULT_VERSION,
+        "decision_trace": {
+            "factor_version": FACTOR_VERSION,
+            "scoring_version": SCORING_VERSION,
+            "weights": dict(candidate["weights"]),
+            "sessions": sessions,
+        },
         "scheme": candidate["scheme"],
         "net_assets": curve[-1]["net_assets"],
         "simulated_account_return": str(

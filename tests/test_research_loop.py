@@ -39,6 +39,14 @@ def test_complete_loop_locks_validation_winner_and_replays_test(tmp_path, monkey
     assert detail["promotion_allowed"] is False
     assert detail["independent_new_samples"] == 0
     account = detail["selected"]
+    for result in (account, detail["default_baseline"]):
+        assert result["result_version"] == 2
+        sessions = result["decision_trace"]["sessions"]
+        assert sessions[0]["execution_date"] == "2026-08-10"
+        assert sessions[0]["action"] == "observe" and sessions[0]["decision"] is None
+        assert sessions[1]["decision"]["cutoff"] == "2026-08-10@close"
+        assert sessions[1]["submissions"][0]["order_index"] == 0
+    assert "decision_summary" not in outcome and "decision_summary" not in detail
     assert account["total_return"] is None
     assert Decimal(account["fees"]) > 0
     # 100 shares at 10.11 after adverse tick rounding, fees 5.01, last close 10.35.

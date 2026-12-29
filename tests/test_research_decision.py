@@ -115,8 +115,11 @@ def test_cli_reports_scientific_stop_as_normal_completion(tmp_path, capsys):
         assert result["research_state"] == "stopped_no_eligible_candidate"
         if operation == "validate":
             assert result["behavior_summary"]["status"] == "comparable"
+            assert result["decision_summary"]["status"] == "comparable"
+            assert result["decision_summary"]["layers"]["scores"]["distinct_paths"] == 3
         else:
             assert "behavior_summary" not in result
+            assert "decision_summary" not in result
     assert len(loop.registry.inspect(eid)["attempts"]) == 3
 
 

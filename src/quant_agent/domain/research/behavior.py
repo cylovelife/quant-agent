@@ -207,7 +207,8 @@ def _curve_paths(
     )
 
 
-def _compare(paths: dict[str, tuple], sessions: tuple[str, ...]) -> dict:
+def compare_paths(paths: dict[str, tuple], sessions: tuple[str, ...]) -> dict:
+    """Group complete economic paths and date their first differences from default."""
     groups = defaultdict(list)
     first = {}
     baseline = paths["default"]
@@ -306,6 +307,6 @@ def summarize_behavior(
     return {
         **header,
         "status": "comparable",
-        "layers": {name: _compare(layer, sessions) for name, layer in paths.items()},
+        "layers": {name: compare_paths(layer, sessions) for name, layer in paths.items()},
         "candidates": metrics,
     }
