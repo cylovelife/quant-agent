@@ -19,10 +19,12 @@ from quant_agent.application.research.experiments import (
     _CONTROLLED_REGISTRATION,
     CONTROLLED_FORMAT,
     ExperimentRegistry,
+    controlled_attempt_id,
 )
 from quant_agent.application.research.loop_data import (
     InsufficientDataError,
     check_phase,
+    positive_cents,
     read_artifact,
     snapshot_frames,
 )
@@ -80,12 +82,17 @@ def _check_protocol(manifest: dict) -> None:
         raise ValueError("unique finite candidates including default required")
     if any(name not in LONG_SCHEMES for name in names):
         raise ValueError("only built-in long weight schemes supported")
-    if isinstance(manifest["initial_cash"], bool):
-        raise ValueError("positive cent-aligned initial cash required")
-    cash = Decimal(manifest["initial_cash"])
-    if not cash.is_finite() or not 0 < cash <= Decimal("1e12") or cash % Decimal("0.01"):
-        raise ValueError("positive cent-aligned initial cash required")
+    cash = positive_cents(
+        manifest["initial_cash"], "positive cent-aligned initial cash string required"
+    )
     policy = policy_from_definition(manifest["policy"])
+    profile = policy.profile("cn_mainboard")
+    if (
+        profile is None
+        or type(profile.buy_lot) is not int
+        or type(profile.settlement_days) is not int
+    ):
+        raise ValueError("mainboard execution policy required")
     if "sizing_comparison" in manifest:
         EntryBudget.parse(manifest["sizing_comparison"], cash, policy)
     if "execution_perturbation" in manifest:
@@ -108,8 +115,8 @@ def _check_protocol(manifest: dict) -> None:
             raise ValueError("explicit artifact path and SHA-256 required")
         if not isinstance(artifact["path"], str) or not artifact["path"]:
             raise ValueError("explicit phase path required")
-    if manifest["validation"]["path"] == manifest["test"]["path"]:
-        raise ValueError("validation and test artifacts must be separate")
+    if any(manifest["validation"][key] == manifest["test"][key] for key in ("path", "sha256")):
+        raise ValueError("protocol validation and test artifacts must be separate")
     budget = manifest["budget"]
     if set(budget) != {"max_candidates", "max_attempts", "max_attempt_seconds"} or any(
         isinstance(value, bool) or not isinstance(value, int) or value <= 0
@@ -168,6 +175,17 @@ def _check_capacity(point: SellCapacity, data: dict) -> None:
         raise ValueError("perturbation must reduce opening capacity")
 
 
+def _check_paths(registry: Path, manifest: dict) -> None:
+    """Check path aliases by metadata only, including SQLite companion files."""
+    paths = [registry, *(Path(str(registry) + suffix) for suffix in ("-journal", "-wal", "-shm"))]
+    for phase in ("validation", "test"):
+        path = Path(manifest[phase]["path"])
+        for other in paths:
+            if path == other or (other.exists() and path.exists() and other.samefile(path)):
+                raise ValueError("registry and phase artifacts must be separate")
+        paths.append(path)
+
+
 def register(registry_path: Path, manifest_path: Path) -> dict:
     """Freeze finite candidates and an opaque test digest without reading the test."""
     manifest_path = Path(manifest_path).resolve()
@@ -177,12 +195,14 @@ def register(registry_path: Path, manifest_path: Path) -> dict:
         artifact = manifest[phase]
         artifact["path"] = str((manifest_path.parent / artifact["path"]).resolve())
     _check_protocol(manifest)
+    registry_path = Path(registry_path).resolve()
+    _check_paths(registry_path, manifest)
+    ExperimentRegistry.check_controlled_artifacts(registry_path, manifest)
     data = read_artifact(manifest["validation"])
     check_phase(data, "validation", manifest["split"])
     if "execution_perturbation" in manifest:
         _check_capacity(SellCapacity.parse(manifest["execution_perturbation"]), data)
     frames = snapshot_frames(data)
-    registry_path = Path(registry_path).resolve()
     registry_path.parent.mkdir(parents=True, exist_ok=True)
     snapshot = publish_snapshot(frames, registry_path.parent / "research-loop-snapshots")
     spec = _spec(manifest, data["instruments"])
@@ -268,7 +288,7 @@ class ResearchLoop:
 
     @staticmethod
     def attempt_id(eid: str, cid: str, phase: str) -> str:
-        return digest(canonical_json([FORMAT, eid, cid, phase]))
+        return controlled_attempt_id(eid, cid, phase)
 
     def _context(self, eid: str) -> tuple[dict, dict, list[dict]]:
         self.registry.require_controlled_registration(eid)
@@ -469,6 +489,10 @@ class ResearchLoop:
             "independent_new_samples": 0,
         }
         winner = max(eligible, key=lambda item: item[0])[1:] if eligible else None
+        if state["locked_candidate"] is not None and (
+            winner is None or state["locked_candidate"] != winner[0]
+        ):
+            raise ValueError("lock does not match managed validation winner")
         if frames is not None:
             # Anchor even jointly truncated curves to the checked registration snapshot.
             sessions = tuple(next(iter(frames.values()))["date"].dt.strftime("%Y-%m-%d"))
@@ -530,20 +554,35 @@ class ResearchLoop:
         return review, winner
 
     def status(self, eid: str) -> dict:
-        state = self.registry.inspect(eid)
+        state, _, _ = self._context(eid)
+        for item in state["attempts"]:
+            if item["attempt_id"] != self.attempt_id(eid, item["candidate_id"], item["phase"]):
+                raise ValueError("attempt differs from managed intent")
         completed = {
             item["candidate_id"]
             for item in state["attempts"]
             if item["phase"] == "validation" and item["outcome"] == "succeeded"
         }
         if completed != {item["candidate_id"] for item in state["candidates"]}:
+            if state["locked_candidate"] is not None:
+                raise ValueError("lock requires complete managed validation")
             return {**state, "research_state": "validation_incomplete", "scientific_decision": None}
         review, winner = self._validation_review(eid)
-        if winner is not None:
-            if any(item["phase"] == "test" for item in state["attempts"]):
-                review["research_state"] = "test_consumed"
-            elif state["locked_candidate"] is not None:
-                review["research_state"] = "candidate_locked"
+        test = next((item for item in state["attempts"] if item["phase"] == "test"), None)
+        if test is not None:
+            if (
+                winner is None
+                or state["locked_candidate"] != winner[0]
+                or test["candidate_id"] != winner[0]
+            ):
+                raise ValueError("test does not match managed validation winner")
+            if test["outcome"] == "succeeded":
+                self.registry.managed_result(eid, winner[0], test["attempt_id"], "test")
+            elif test["outcome"] is not None:
+                self.registry.require_managed_attempt(test["attempt_id"])
+            review["research_state"] = "test_consumed"
+        elif state["locked_candidate"] is not None:
+            review["research_state"] = "candidate_locked"
         return {**state, **review}
 
     def lock(self, eid: str) -> dict:

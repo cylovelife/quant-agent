@@ -13,7 +13,11 @@ from tempfile import TemporaryDirectory
 import pandas as pd
 
 from quant_agent.application.paper.ledger import PaperLedger
-from quant_agent.application.research.loop_data import InsufficientDataError, require_factors
+from quant_agent.application.research.loop_data import (
+    InsufficientDataError,
+    raw_price,
+    require_factors,
+)
 from quant_agent.application.research.model_selection import long_weight_score
 from quant_agent.domain.market.serialization import canonical_json, digest
 from quant_agent.domain.research.decision_trace import (
@@ -188,7 +192,7 @@ def _simulate(
                 decision = _close_decision(
                     previous,
                     ranking,
-                    Decimal(rows[(previous, ranking[0]["code"])]["close"]),
+                    raw_price(rows[(previous, ranking[0]["code"])]["close"]),
                     ledger.snapshot("research")["positions"],
                     budget,
                 )
@@ -266,7 +270,7 @@ def _simulate(
             state = ledger.snapshot("research")
             market_value = sum(
                 (
-                    Decimal(rows[(day, item["code"])]["close"]) * item["quantity"]
+                    raw_price(rows[(day, item["code"])]["close"]) * item["quantity"]
                     for item in state["positions"]
                 ),
                 Decimal(0),

@@ -91,13 +91,91 @@ def _json(value):
     return canonical_json(value).decode("utf-8")
 
 
+def controlled_attempt_id(eid: str, cid: str, phase: str) -> str:
+    return digest(canonical_json([CONTROLLED_FORMAT, eid, cid, phase]))
+
+
+def _reserved_attempts(eid: str, definitions: list[dict]) -> set[str]:
+    return {
+        controlled_attempt_id(eid, digest(canonical_json(definition)), phase)
+        for definition in definitions
+        for phase in ("validation", "test")
+    }
+
+
+def _same_artifact(left: dict, right: dict) -> bool:
+    if left["path"] == right["path"] or left["sha256"] == right["sha256"]:
+        return True
+    try:
+        return Path(left["path"]).samefile(right["path"])
+    except FileNotFoundError:
+        # A sealed test need not be present at registration time.
+        return False
+
+
+def _validation_overlaps_test(validation: dict, test: dict) -> bool:
+    window, reserved = validation["split"], test["split"]
+    return _same_artifact(validation["validation"], test["test"]) or (
+        window["validation_start"] <= reserved["test_end"]
+        and reserved["test_start"] < window["test_start"]
+    )
+
+
+def _check_phase_reservations(conn: sqlite3.Connection, protocol: dict) -> None:
+    """Inspect registered intents only. Never open a test file or load account results."""
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='controlled_registrations'"
+    ).fetchone():
+        return
+    rows = conn.execute(
+        """SELECT e.identity_json, m.attempt_id AS completed
+           FROM controlled_registrations c
+           JOIN experiments e ON e.experiment_id=c.experiment_id
+           LEFT JOIN experiment_attempts a ON a.experiment_id=c.experiment_id AND a.phase='test'
+           LEFT JOIN managed_attempt_results m ON m.attempt_id=a.attempt_id"""
+    )
+    used_for_validation = False
+    replaying_consumed = False
+    for row in rows:
+        existing = json.loads(row["identity_json"])["parameters"]["protocol"]
+        if existing == protocol:
+            replaying_consumed = row["completed"] is not None
+            continue
+        if row["completed"] is None and _validation_overlaps_test(protocol, existing):
+            raise ValueError("validation overlaps an unconsumed controlled test")
+        if _same_artifact(protocol["test"], existing["test"]):
+            raise ValueError("controlled test artifact already reserved")
+        used_for_validation |= _validation_overlaps_test(existing, protocol)
+    # A completed test may become later validation data. Re-registering the
+    # original immutable experiment must remain idempotent after that rollover.
+    if used_for_validation and not replaying_consumed:
+        raise ValueError("registered validation overlaps the proposed controlled test")
+
+
 class ExperimentRegistry:
     """Separate explicit SQLite file; creation never overwrites another database."""
 
-    def __init__(self, path):
+    def __init__(self, path: str | Path, *, generic_commands_only: bool = False) -> None:
         self.path = Path(path).resolve()
+        self._generic_commands_only = generic_commands_only
         with self.connection():
             pass
+
+    @staticmethod
+    def check_controlled_artifacts(registry_path: Path, protocol: dict) -> None:
+        """Preflight an absolute-path protocol before reading its validation data."""
+        if Path(registry_path).exists():
+            with ExperimentRegistry(registry_path).connection() as conn:
+                _check_phase_reservations(conn, protocol)
+
+    def _check_write_origin(self, conn: sqlite3.Connection, eid: str) -> None:
+        if (
+            self._generic_commands_only
+            and conn.execute(
+                "SELECT 1 FROM controlled_registrations WHERE experiment_id=?", (eid,)
+            ).fetchone()
+        ):
+            raise ValueError("controlled experiment requires dedicated research-loop commands")
 
     @classmethod
     def create(cls, path):
@@ -246,6 +324,14 @@ class ExperimentRegistry:
                     "replayed": True,
                     "promotion_allowed": False,
                 }
+            if controlled:
+                # The read-only preflight may have raced another registration.
+                _check_phase_reservations(conn, protocol)
+                for reserved in _reserved_attempts(eid, parameters["definitions"]):
+                    if conn.execute(
+                        "SELECT 1 FROM experiment_attempts WHERE attempt_id=?", (reserved,)
+                    ).fetchone():
+                        raise ValueError("controlled attempt id already in use")
             overlap = conn.execute(
                 "SELECT experiment_id FROM experiments WHERE test_start<=? AND test_end>=? LIMIT 1",
                 (split["test_end"], split["test_start"]),
@@ -295,6 +381,7 @@ class ExperimentRegistry:
             raise ValueError("candidate definition must be a nonempty object")
         cid = digest(canonical_json(definition))
         with self.connection(write=True) as conn:
+            self._check_write_origin(conn, eid)
             identity = self._experiment(conn, eid)
             self._check_runtime(identity)
             old = conn.execute(
@@ -339,6 +426,7 @@ class ExperimentRegistry:
         if phase not in {"validation", "test"}:
             raise ValueError("phase must be validation or test")
         with self.connection(write=True) as conn:
+            self._check_write_origin(conn, eid)
             identity = self._experiment(conn, eid)
             self._check_runtime(identity)
             prior = conn.execute(
@@ -349,6 +437,16 @@ class ExperimentRegistry:
                 if tuple(prior) != (eid, cid, phase):
                     raise ValueError("attempt id conflicts with frozen intent")
                 return {"attempt_id": attempt_id, "replayed": True}
+            if self._generic_commands_only and len(attempt_id) == 64:
+                # Controlled IDs share the ledger's global primary key. Also
+                # protect candidates not yet added after the registration write.
+                for row in conn.execute(
+                    """SELECT c.experiment_id, e.identity_json FROM controlled_registrations c
+                       JOIN experiments e ON e.experiment_id=c.experiment_id"""
+                ):
+                    definitions = json.loads(row["identity_json"])["parameters"]["definitions"]
+                    if attempt_id in _reserved_attempts(row["experiment_id"], definitions):
+                        raise ValueError("attempt id reserved for a controlled experiment")
             if not conn.execute(
                 "SELECT 1 FROM candidates WHERE experiment_id=? AND candidate_id=?",
                 (eid, cid),
@@ -402,11 +500,12 @@ class ExperimentRegistry:
             raise ValueError("outcome and details are required")
         with self.connection(write=True) as conn:
             row = conn.execute(
-                "SELECT started_at FROM experiment_attempts WHERE attempt_id=?",
+                "SELECT experiment_id,started_at FROM experiment_attempts WHERE attempt_id=?",
                 (attempt_id,),
             ).fetchone()
             if not row:
                 raise ValueError("attempt not registered")
+            self._check_write_origin(conn, row["experiment_id"])
             old = conn.execute(
                 "SELECT outcome,result_json,elapsed_seconds FROM experiment_results WHERE attempt_id=?",
                 (attempt_id,),
@@ -499,6 +598,7 @@ class ExperimentRegistry:
 
     def lock_candidate(self, eid, cid):
         with self.connection(write=True) as conn:
+            self._check_write_origin(conn, eid)
             identity = self._experiment(conn, eid)
             self._check_runtime(identity)
             old = conn.execute(
@@ -548,6 +648,19 @@ class ExperimentRegistry:
                 is None
             ):
                 raise ValueError("dedicated controlled registration required")
+
+    def require_managed_attempt(self, attempt_id: str) -> None:
+        """Require a worker-recorded completion, including a recorded worker failure."""
+        with self.connection() as conn:
+            if (
+                not conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_attempt_results'"
+                ).fetchone()
+                or not conn.execute(
+                    "SELECT 1 FROM managed_attempt_results WHERE attempt_id=?", (attempt_id,)
+                ).fetchone()
+            ):
+                raise ValueError("completed managed evidence required")
 
     def managed_result(self, eid: str, cid: str, attempt_id: str, phase: str) -> dict:
         """Read only completed, managed evidence for an exact immutable intent."""

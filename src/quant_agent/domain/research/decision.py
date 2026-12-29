@@ -4,7 +4,7 @@
 """
 
 from dataclasses import asdict, dataclass
-from decimal import Decimal
+from decimal import ROUND_HALF_EVEN, Context, Decimal, localcontext
 
 
 @dataclass(frozen=True)
@@ -63,8 +63,10 @@ def judge_candidate(
         missing.append("insufficient_sessions")
     if evidence.filled_orders < policy.min_filled_orders:
         missing.append("insufficient_filled_orders")
-    net_profit = evidence.net_assets - initial_cash
-    excess = evidence.net_assets - default_net_assets
+    # Replay with the worker's precision even if the caller rounds cents away.
+    with localcontext(Context(prec=28, rounding=ROUND_HALF_EVEN)):
+        net_profit = evidence.net_assets - initial_cash
+        excess = evidence.net_assets - default_net_assets
     rejected = []
     if net_profit <= 0:
         rejected.append("nonpositive_net_profit")

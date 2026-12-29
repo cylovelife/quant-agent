@@ -208,12 +208,9 @@ def policy_from_definition(value: dict) -> ExecutionPolicy:
     )
 
 
-def _instrument_matches(instrument: Instrument, profile: FeeProfile | None) -> bool:
-    if (
-        profile is None
-        or instrument.market != profile.market
-        or instrument.exchange not in {"SSE", "SZSE"}
-    ):
+def instrument_matches_exchange(instrument: Instrument) -> bool:
+    """Check a declared profile and security code against the supported exchange prefixes."""
+    if instrument.exchange not in {"SSE", "SZSE"}:
         return False
     if (
         not isinstance(instrument.code, str)
@@ -292,7 +289,11 @@ def match_order(
     if order.execution_date < policy.effective_from:
         return fail("unavailable", "policy_not_effective")
     profile = policy.profile(instrument.profile)
-    if not _instrument_matches(instrument, profile):
+    if (
+        profile is None
+        or instrument.market != profile.market
+        or not instrument_matches_exchange(instrument)
+    ):
         return fail("unavailable", "instrument_profile_mismatch")
     if (order.market, order.code) != (instrument.market, instrument.code) or (
         quote.market,

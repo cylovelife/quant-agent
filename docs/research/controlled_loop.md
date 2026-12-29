@@ -2,6 +2,19 @@
 
 `run.py --research-loop REQUEST_JSON` 接通长期权重研究的验证选型、候选锁定、一次隔离测试和账户评估。首版仅支持 `synthetic_long_weights_v1`；不读取行情缓存，不调用前瞻试验登记、推进或参数更新。
 
+## 四轮审核与 RSI 的关系
+
+这四轮实现了 [RSI 设计](../design_selfloop_v1.md) 中可用构造数据验证的研究流程。反馈由验证阶段生成，供研究者决定是否提出下一份独立假设。系统不会根据测试结果回头选型。
+
+| 环节 | 已验证的行为 | 证据边界 |
+|---|---|---|
+| 输入与时点 | 登记时冻结验证文件、测试文件摘要与日期。验证和测试分别校验实际读取的字节。逐日全池检查主板标的、原始价格、前收因子、开盘事实的来源及可见时间 | 只接收构造的 `raw` 数据和预先给出的五项因子。快照中成交量、成交额为占位值，不能证明真实流动性或财务披露时间 |
+| 因子与行为 | 第一、二轮沿评分、排名、目标、委托、成交、持仓、净资产定位首个差异。缺失因子在评分前拒绝 | 候选间可能同仓同收益。没有新估计的 IC、ICIR、显著性或因子准入结论 |
+| 指标与归因 | 第三轮对照固定百股与同入场预算。第四轮只降低一次卖出容量，分别核算偏离日、首次恢复、再次偏离、现金及净资产差 | 同预算不保证同风险。恢复持仓后仍可能有资金差，费用已计入净资产，不能再扣一次 |
+| 反馈与停止 | `scientific_decision` 先检查覆盖，再检查固定百股账户的扣费后净利和相对 default 的差额。没有合格候选就停止。有合格候选仍须显式锁定，再从空仓开始一次测试 | 四份摘要只解释验证结果。测试不能改变赢家，重放不增加样本，不更新生产权重、因子池或前瞻账户 |
+
+因此可以检查受控选型与执行敏感性。真实历史研究仍需另行冻结时点数据、存续标的池、日历、公司行动、成本与标签边界，做跨窗口和样本外检验。此处不据构造收益启动自动调参。
+
 ## 运行与证据
 
 在项目根目录使用项目 Python 环境：
@@ -10,6 +23,7 @@
 python tests/offline_research_loop.py --output reports/research-loop-demo
 python tests/offline_research_loop.py --output reports/research-sizing-demo --target-notional 5000.00
 python -m pytest -q tests/test_research_sizing.py tests/test_research_sizing_execution.py
+python -m pytest -q tests/test_research_input_contract.py tests/test_research_command_isolation.py tests/test_research_reservations.py tests/test_research_perturbation.py
 python -m pytest -q tests/test_research_trace.py tests/test_research_insufficient_data.py tests/test_research_behavior.py tests/test_research_decision.py tests/test_research_loop.py tests/test_research_loop_gates.py tests/test_research_experiments.py tests/test_temporal_validation.py
 ```
 
@@ -142,7 +156,7 @@ python -m pytest -q tests/test_research_perturbation.py
 
 - `factor_version=synthetic_long_factors_v1` 标识构造五维因子的字段及可见时间约定。`scoring_version=long_weight_score_v1` 标识原有评分规则。`weights` 保留冻结候选的完整权重，实际只使用质量、成长、现金流、资产负债和估值的正权重并归一化，排除 macro。版本名描述计算口径，具体输入和代码身份由原登记与阶段摘要固定。
 - `sessions[]` 每个执行日一项。`execution_date` 是开盘处理日，`decision.signal_date` 是前一交易日，`decision.cutoff` 是该日收盘。首日开盘仅观察，`decision=null`。首日收盘的信号在第二项中，末日收盘后没有下一开盘，不追加虚构决策。
-- `decision.ranking[]` 保留全池 `market`、`code`、`known_at`、`factors`、实际浮点评分 `score` 和从 1 开始的 `rank`。分数降序，同分按代码升序。评分路径按证券对齐，保留浮点末位差异。排名路径只比较证券次序。即便排名变化，第一名也可能不变。
+- `decision.ranking[]` 保留全池 `market`、`code`、`known_at`、`factors`、实际浮点评分 `score` 和从 1 开始的 `rank`。分数降序，浮点值完全相等时按代码升序。评分路径按证券对齐，保留浮点末位差异。排名路径只比较证券次序。即便排名变化，第一名也可能不变。
 - `decision.target` 为第一名和目标 100 股。`decision.planned_orders` 按前一日实际持仓先卖后买，不提前使用次日开盘价、停牌、容量或成交结果。目标已持有时仍保留评分、排名和目标，计划为空。
 - `submissions[]` 逐项对应当日计划。`plan_index` 指向当日计划，`order_index` 指向账户全期 `orders`，均从 0 开始。已提交的拒单和未成交单有实际索引，原因查对应订单。跳过的计划使用 `order_index=null` 并填写 `not_submitted_reason`。
 
@@ -291,6 +305,9 @@ python -m pytest -q tests/test_research_perturbation.py
 
 ## 冻结和隔离
 
+- 本金须为正的整分十进制字符串，`open` 与 `close` 也可给整分 JSON 数值。数值型开收盘价按十进制原文校验，超出整分不四舍五入。主板成交政策对两种仓位方案均必需。所有证券的开盘事实均要求非空文本来源及同日 `@preopen` 或 `@open` 时点。
+- 登记库及 SQLite 辅助文件与阶段文件分开。读验证文件前、登记写事务中分别核对同库封存。各试验不得重复登记同一测试文件，验证与未消费的测试不得共用路径、现存文件、摘要或交叠时窗。已用于验证的数据不能再作新测试。受控测试完成后可用于后续滚动验证，原登记保持可回读，独立样本数仍为零。
+- 通用 `--research-experiment` 可查登记原始记录，禁止向受控登记增补候选、启动或结束尝试、锁定候选，也不能通过另一登记占用其预定尝试 ID。受控 `status` 核对候选锁、尝试身份和受控结果来源。测试尝试开始就占用唯一机会，`test_consumed` 包括未完成、失败和成功三种情况，须结合 `attempts[].outcome` 阅读。
 - manifest 固定候选全集及顺序（必须包含 `default`）、验证与测试 SHA-256、日期边界、初始现金、成交政策、科学判定策略及预算。代码与环境继续由现有实验登记冻结。
 - 受控协议只允许通过专用登记入口创建；同事务写入不可修改的登记来源标记。通用 `--research-experiment register` 在打开快照前拒绝冒用该协议。执行入口先验证来源，再核对内外协议完整一致；旧版本没有来源标记的记录不会被自动升级为受控证据。
 - 候选来自既有 `LONG_SCHEMES`，复用同一个五维评分函数；不纳入 macro，不训练模型、不接受自定义代码。验证先进行上述判定，仅对合格候选按扣费后期末净资产排序，平分按预声明顺序。不能把 IC 排名当账户收益。

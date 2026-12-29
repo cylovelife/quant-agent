@@ -59,7 +59,7 @@ def main(request_path):
                     return 0
                 except FileExistsError:
                     pass
-        registry = ExperimentRegistry(target)
+        registry = ExperimentRegistry(target, generic_commands_only=True)
         if op == "register":
             result = registry.register(relative(request["snapshot_path"]), request["spec"])
         elif op == "candidate":
