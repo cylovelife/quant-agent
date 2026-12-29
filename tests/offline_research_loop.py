@@ -19,9 +19,21 @@ ROOT = Path(__file__).resolve().parents[1]
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", required=True, type=Path, help="new output directory only")
-    output = parser.parse_args().output.resolve()
+    parser.add_argument(
+        "--target-notional",
+        help="compare a fixed entry notional (e.g. 5000.00) during validation only",
+    )
+    args = parser.parse_args()
+    output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     manifest = make_fixture(output / "fixture")
+    if args.target_notional is not None:
+        protocol = json.loads(manifest.read_text())
+        protocol["sizing_comparison"] = {
+            "version": "entry_notional_v1",
+            "target_notional": args.target_notional,
+        }
+        manifest.write_text(json.dumps(protocol, sort_keys=True))
     env = os.environ.copy()
     env.update(PYTHONPATH=str(ROOT / "src"), QUANT_AGENT_HOME=str(output / "workspace"))
     eid = None
@@ -51,6 +63,11 @@ def main() -> int:
         if operation == "register":
             eid = receipt["experiment_id"]
     details = receipts["test"]["details"]
+    if args.target_notional is not None:
+        assert receipts["validate"]["sizing_summary"]["status"] == "comparable"
+        assert "sizing_summary" not in receipts["lock"]
+        assert "sizing_summary" not in receipts["test"]
+        assert "sizing_summary" not in details and "budget_accounts" not in details
     summary = {
         "experiment_id": eid,
         "selected": receipts["lock"]["scheme"],

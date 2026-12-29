@@ -238,7 +238,7 @@ def summarize_behavior(
     policy_id: str,
     policy_version: str,
 ) -> dict:
-    """Compare all managed accounts in frozen declaration order, including rejections."""
+    """Take identities from the frozen candidates and economics from this arm's accounts."""
     schemes = [item.scheme for item in candidates]
     if (
         len(set(schemes)) != len(schemes)
@@ -280,7 +280,6 @@ def summarize_behavior(
                 requests, executions, costs = _order_paths(
                     account, sessions, initial_cash, policy_id, policy_version
                 )
-                excess = assets[-1] - baseline.net_assets
         except _NotComparable as exc:
             reason = str(exc)
         except KeyError as exc:
@@ -298,12 +297,18 @@ def summarize_behavior(
                     "candidate_id": candidate.candidate_id,
                     **exposure,
                     **costs,
-                    "excess_net_assets_vs_default": f"{excess:.2f}",
                 }
             )
             continue
         return {**header, "status": "not_comparable", "scheme": scheme, "reason": reason}
 
+    # Each sizing arm must use its own checked default, even when declaration
+    # order places default after the first candidate.
+    with localcontext(Context(prec=28, rounding=ROUND_HALF_EVEN)):
+        assets_by_scheme = paths["net_assets"]
+        for row in metrics:
+            excess = assets_by_scheme[row["scheme"]][-1] - assets_by_scheme["default"][-1]
+            row["excess_net_assets_vs_default"] = f"{excess:.2f}"
     return {
         **header,
         "status": "comparable",

@@ -22,7 +22,9 @@ from quant_agent.domain.research.decision_trace import (
     plan_orders,
     session_outcome,
 )
+from quant_agent.domain.research.sizing import BUDGET_RESULT_VERSION, EntryBudget
 from quant_agent.domain.trading.execution import (
+    ExecutionPolicy,
     Instrument,
     OpenQuote,
     Order,
@@ -31,16 +33,13 @@ from quant_agent.domain.trading.execution import (
 )
 
 
-def _close_decision(
-    day: str, observations: dict[str, dict], positions: list[dict], weights: dict
-) -> dict:
-    """Use only the signal session. The recorded ranking is the one we trade."""
+def _rank(observations: dict[str, dict], weights: dict) -> list[dict]:
     panel = pd.DataFrame(
         [{"code": code, **require_factors(row)} for code, row in sorted(observations.items())]
     )
     panel["score"] = long_weight_score(panel, weights)
     ranked = panel.sort_values(["score", "code"], ascending=[False, True])
-    ranking = [
+    return [
         {
             "rank": rank,
             "market": "cn",
@@ -53,13 +52,29 @@ def _close_decision(
             ranked[["code", "score"]].itertuples(index=False, name=None), 1
         )
     ]
-    target = {"market": "cn", "code": ranking[0]["code"], "quantity": TARGET_QUANTITY}
+
+
+def _close_decision(
+    day: str,
+    ranking: list[dict],
+    close: Decimal,
+    positions: list[dict],
+    budget: EntryBudget | None,
+) -> dict:
+    """Both accounts see the same ranking and price, each sees only its own holdings."""
+    code = ranking[0]["code"]
+    quantity = TARGET_QUANTITY
+    sizing = {}
+    if budget is not None:
+        quantity, sizing = budget.size(code, close, positions)
+    target = {"market": "cn", "code": code, "quantity": quantity}
     return {
         "signal_date": day,
         "cutoff": day + "@close",
         "ranking": ranking,
         "target": target,
         "planned_orders": plan_orders(positions, target),
+        **({"sizing": sizing} if budget is not None else {}),
     }
 
 
@@ -67,10 +82,36 @@ def evaluate_account(
     data: dict, candidate: dict, policy_definition: dict, initial_cash: str
 ) -> dict:
     """Top one, 100 shares, next supplied open; no automatic portfolio promotion."""
+    return _simulate(data, candidate, policy_from_definition(policy_definition), initial_cash)
+
+
+def evaluate_pair(
+    data: dict, candidate: dict, policy_definition: dict, initial_cash: str, sizing_comparison: dict
+) -> tuple[dict, dict]:
+    """Compute each close signal once. The second ledger receives no first-ledger outcomes."""
+    policy = policy_from_definition(policy_definition)
+    budget = EntryBudget.parse(sizing_comparison, Decimal(initial_cash), policy)
+    fixed = _simulate(data, candidate, policy, initial_cash)
+    rankings = {
+        day["decision"]["signal_date"]: day["decision"]["ranking"]
+        for day in fixed["decision_trace"]["sessions"][1:]
+    }
+    paired = _simulate(data, candidate, policy, initial_cash, rankings=rankings, budget=budget)
+    return fixed, paired
+
+
+def _simulate(
+    data: dict,
+    candidate: dict,
+    policy: ExecutionPolicy,
+    initial_cash: str,
+    *,
+    rankings: dict[str, list[dict]] | None = None,
+    budget: EntryBudget | None = None,
+) -> dict:
     instruments = {item["code"]: Instrument(**item) for item in data["instruments"]}
     rows = {(row["date"], row["code"]): row for row in data["rows"]}
     dates = data["sessions"]
-    policy = policy_from_definition(policy_definition)
     orders, curve, sessions = [], [], []
     peak = Decimal(initial_cash)
     drawdown = Decimal(0)
@@ -85,11 +126,20 @@ def evaluate_account(
             first_order = len(orders)
             if index:
                 previous = dates[index - 1]
+                ranking = (
+                    rankings[previous]
+                    if rankings is not None
+                    else _rank(
+                        {code: rows[(previous, code)] for code in instruments},
+                        candidate["weights"],
+                    )
+                )
                 decision = _close_decision(
                     previous,
-                    {code: rows[(previous, code)] for code in instruments},
+                    ranking,
+                    Decimal(rows[(previous, ranking[0]["code"])]["close"]),
                     ledger.snapshot("research")["positions"],
-                    candidate["weights"],
+                    budget,
                 )
                 for plan_index, intent in enumerate(decision["planned_orders"]):
                     code, side = intent["code"], intent["side"]
@@ -177,7 +227,12 @@ def evaluate_account(
                 }
             )
     return {
-        "result_version": RESULT_VERSION,
+        "result_version": RESULT_VERSION if budget is None else BUDGET_RESULT_VERSION,
+        **(
+            {"sizing_comparison": budget.definition(), "policy_id": policy.policy_id}
+            if budget is not None
+            else {}
+        ),
         "decision_trace": {
             "factor_version": FACTOR_VERSION,
             "scoring_version": SCORING_VERSION,

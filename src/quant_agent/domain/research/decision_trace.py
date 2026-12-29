@@ -5,7 +5,9 @@
 
 from math import ulp
 
+from quant_agent.domain.market.serialization import canonical_json
 from quant_agent.domain.research.behavior import compare_paths
+from quant_agent.domain.research.sizing import EntryBudget, RawPrices
 
 RESULT_VERSION = 2
 FACTOR_VERSION = "synthetic_long_factors_v1"
@@ -21,7 +23,7 @@ def plan_orders(positions: list[dict], target: dict) -> list[dict]:
         for code, qty in sorted(holdings.items())
         if code != target["code"]
     ]
-    if target["code"] not in holdings:
+    if target["quantity"] > 0 and target["code"] not in holdings:
         orders.append({**target, "side": "buy", "limit_price": None})
     return orders
 
@@ -30,6 +32,8 @@ def session_outcome(decision: dict | None, submitted: list[dict]) -> tuple[str, 
     """Label the open, keeping realized outcomes out of the preceding close."""
     if decision is None:
         return "observe", "no_previous_session"
+    if decision["target"]["quantity"] == 0 and all(r["status"] == "filled" for r in submitted):
+        return ("partially_executed" if submitted else "unable_to_trade"), "budget_below_lot"
     if not decision["planned_orders"]:
         return "hold", "target_already_held"
     filled = sum(result["status"] == "filled" for result in submitted)
@@ -181,6 +185,46 @@ def _decision_paths(
         "targets": tuple(targets),
         "planned_orders": tuple(plans),
     }, tuple(inputs)
+
+
+def check_budget_trace(
+    fixed: dict, paired: dict, budget: EntryBudget, prices: dict[tuple[str, str], RawPrices]
+) -> None:
+    """Anchor to the checked fixed trace, registered raw closes and this ledger's own positions."""
+    reference = fixed["decision_trace"]
+    trace = _object(paired["decision_trace"])
+    if any(
+        canonical_json(trace[k]) != canonical_json(reference[k])
+        for k in ("factor_version", "scoring_version", "weights")
+    ):
+        raise _TraceMismatch("scoring_contract_mismatch")
+    entries = _rows(trace["sessions"])
+    original = reference["sessions"]
+    if len(entries) != len(original) or entries[0] != original[0]:
+        raise _TraceMismatch("calendar_mismatch")
+    cursor = 0
+    for i, entry in enumerate(entries[1:]):
+        prior = original[i + 1]
+        signal = prior["decision"]
+        decision = _object(entry["decision"])
+        if entry["execution_date"] != prior["execution_date"] or any(
+            canonical_json(decision[k]) != canonical_json(signal[k])
+            for k in ("signal_date", "cutoff", "ranking")
+        ):
+            raise _TraceMismatch("signal_mismatch")
+        code = signal["target"]["code"]
+        positions = paired["curve"][i]["positions"]
+        quantity, sizing = budget.size(code, prices[signal["signal_date"], code].close, positions)
+        target = {**signal["target"], "quantity": quantity}
+        actual = _object(decision["target"])
+        if type(actual["quantity"]) is not int or actual != target or decision["sizing"] != sizing:
+            raise _TraceMismatch("sizing_mismatch")
+        plans = plan_orders(positions, target)
+        if decision["planned_orders"] != plans:
+            raise _TraceMismatch("plan_mismatch")
+        cursor = _check_submissions(entry, plans, paired["orders"], cursor)
+    if cursor != len(paired["orders"]):
+        raise _TraceMismatch("unlinked_order")
 
 
 def summarize_decisions(

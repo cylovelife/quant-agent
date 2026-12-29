@@ -8,6 +8,8 @@
 
 ```bash
 python tests/offline_research_loop.py --output reports/research-loop-demo
+python tests/offline_research_loop.py --output reports/research-sizing-demo --target-notional 5000.00
+python -m pytest -q tests/test_research_sizing.py tests/test_research_sizing_execution.py
 python -m pytest -q tests/test_research_trace.py tests/test_research_insufficient_data.py tests/test_research_behavior.py tests/test_research_decision.py tests/test_research_loop.py tests/test_research_loop_gates.py tests/test_research_experiments.py tests/test_temporal_validation.py
 ```
 
@@ -20,6 +22,46 @@ python -m pytest -q tests/test_research_trace.py tests/test_research_insufficien
 ```
 
 后续将 `manifest` 换成 `experiment_id`，依次执行 `validate`、`lock`、`test`；`status` 只读。路径相对请求文件，manifest 内路径相对 manifest 文件。CLI 执行失败退出码为 2，包括回读已失败测试；科学判定停止为正常完成（退出码 0），调用方必须检查 `research_state`，不能仅凭退出码推进。`status` 返回结果中的 JSON 字段供审计，不触发执行。
+
+## 固定 100 股与同资金预算对照（第三轮，2026-12-29）
+
+**验证时可以同时观察两种下单量，筛选、锁定和一次性测试始终使用固定 100 股。** 第一条演示命令保留原行为，第二条为所有验证候选设置相同的开仓名义预算。5000 元仅用于示例，协议没有默认金额。要启用对照，在新登记的 manifest 中显式加入以下字段。
+
+~~~json
+"sizing_comparison": {"version": "entry_notional_v1", "target_notional": "5000.00"}
+~~~
+
+`target_notional` 是以元为单位、两位小数的正数字符串，不能超过 `initial_cash`，不接受前导零、指数表示、额外字段或未知版本。这个金额随 manifest 冻结。原 `budget` 继续限制候选数、尝试次数和时间。两组在同一次候选验证中运行，使用相同的标的池、交易日、初始现金、raw 价格、开盘事实与成交政策，各用独立临时账本。登记后更改本地 manifest 不会改变已冻结的金额。
+
+### 下单量与成交
+
+每个候选在一个信号日只打一次分。两组使用同一份收盘排名和第一名，各自依据上一日实际持仓制定计划。固定组新建仓买 100 股。预算组新建仓或换股时，按 `floor(目标金额 / (信号日 raw 收盘价 × 每手股数)) × 每手股数` 取整。每手股数来自冻结的主板执行政策。已有同一标的时继续持有，不随价格涨跌补仓或减仓。
+
+- 预算不足一手保留第一名，目标量为 0，不发零股订单，不改买第二名。空仓时记 `unable_to_trade`，原因 `budget_below_lot`。若需换股，仍计划卖出旧仓，仅卖出成功记 `partially_executed`。旧仓卖不掉时保留实际失败原因，不能再买第二只。
+- 下一声明交易日开盘，沿用现有撮合检查价格限制、滑点、整单容量、费用和实际现金。不能用开盘信息提前缩量。名义预算决定前收目标数量，成交时的硬约束是账户可用现金。跳空后含费支出可以超过名义预算，现金不足则整单拒绝。未持有时，下一收盘按新信号重新制定计划。
+- 例如前收 10.05 元，5000 元只能计划 400 股，目标市值 4020 元。若次日开盘 12.50 元，模拟成交价 12.51 元，成交额 5004 元，费用 5.05 元，含费超预算 9.05 元。同日另一个候选前收 10.00 元可计划 500 股。相同预算无法保证实际投入或风险相同。
+
+### 如何核对回执
+
+验证回执 `validation[].details.accounts[0]` 保留固定组 `result_version=2`。开启对照后，同一尝试另存 `budget_accounts[0]`，版本为 3，含 `sizing_comparison` 和执行 `policy_id`。预算组 `decision_trace.sessions[].decision.sizing` 记录前收 `reference_close`、每手股数 `buy_lot`、目标市值 `target_value` 与 `entry / keep_position / budget_below_lot` 原因。首日无前一信号，仍只观察。
+
+仅开启对照的 `validate` 增加 `sizing_summary.version=1`。按 `candidates[]` 的候选身份查找 `fixed_100` 与 `entry_budget`。下表取自构造演示，8 月 3 日至 6 日，本金 10000 元，名义预算 5000 元，金额均为元。
+
+| 候选 | 固定组期末 | 固定组减现金 | 固定组减同组 default | 预算组期末 | 预算组减现金 | 预算组减同组 default | 预算组减固定组 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| default | 9978.99 | -21.01 | 0.00 | 9930.96 | -69.04 | 0.00 | -48.03 |
+| quality_first | 10018.99 | 18.99 | 40.00 | 10090.96 | 90.96 | 160.00 | 71.97 |
+| valuation_first | 9978.99 | -21.01 | 0.00 | 9930.96 | -69.04 | 0.00 | -48.03 |
+
+1. 两组均按日终 raw 市值加现金估值，期末不卖出。`excess_net_assets_vs_cash` 减去零利息现金基准，本例无中途资金流。`excess_net_assets_vs_default` 减去相同数量规则下的 `default` 期末净资产。`budget_minus_fixed` 给出同候选两组的净资产差及费用差。净资产已反映成交价格与费用，不再扣滑点或费用。
+2. 每个 `signals[]` 对齐信号日、执行日、目标代码与前收。`target_quantity / target_value` 记录收盘计划，`actual_code / actual_quantity` 记录实际日终持仓，可核对卖出失败后保留的旧仓。另列收盘市值、仓位比例、现金、当日总费用、净资产、开盘动作和原因。`buy_notional` 为买入成交额，`buy_cost` 只含买入成交额和买入费用。`buy_cost_minus_budget` 仅在预算组有买入成交时有值。日级 `budget_minus_fixed` 比较当日收盘净资产和当日费用。
+3. 本例 `quality_first` 两组日均收盘仓位约为 7.68% 与 30.59%，费用为 5.01 与 5.04 元。日终仓位仅描述当时持仓，不能替代隔夜或开盘后敞口。净差只供构造数据核算。宽基和风险预算基准留待具备同日历、资金流和分红证据后接入。
+
+### 失败与重放
+
+每个候选只占用一次验证尝试。任一账户所需的开盘事实缺失或整次尝试超时，沿用现有失败门禁，不能退回单组或自动重试。登记身份、账户配对、候选、预算版本或费用政策标识不符时拒绝受控结果。旧登记不自动升级，代码指纹变化需另建登记。
+
+摘要复用已校验的验证快照与回执，核对交易日、排名、前收、计划、提交索引、开盘价、成交容量、逐笔现金与持仓估值，不重新打分或撮合。仅诊断字段缺失或冲突时返回 `status=not_comparable` 和原因，不返回部分候选指标，保留固定组科学判定。`status / lock / test` 不增加对照摘要，测试阶段不执行预算组。无合格候选时仍可查看验证对照，重复回读不增加独立样本。
 
 ## 从收盘决策追到次日成交（第二轮，2026-12-29）
 
@@ -40,7 +82,7 @@ python -m pytest -q tests/test_research_trace.py tests/test_research_insufficien
 
 ### 逐日记录
 
-新账户回执标识为 `result_version=2`。验证账户位于 `validation[].details.accounts[0]`，一次性构造测试的账户位于 `details.selected` 和 `details.default_baseline`。各账户独立保留 `decision_trace`，不跨阶段继承。输入协议仍为 `synthetic_long_weights_v1`。
+固定 100 股账户回执标识为 `result_version=2`。验证账户位于 `validation[].details.accounts[0]`，一次性构造测试的账户位于 `details.selected` 和 `details.default_baseline`。各账户独立保留 `decision_trace`，不跨阶段继承。输入协议仍为 `synthetic_long_weights_v1`。
 
 - `factor_version=synthetic_long_factors_v1` 标识构造五维因子的字段及可见时间约定。`scoring_version=long_weight_score_v1` 标识原有评分规则。`weights` 保留冻结候选的完整权重，实际只使用质量、成长、现金流、资产负债和估值的正权重并归一化，排除 macro。版本名描述计算口径，具体输入和代码身份由原登记与阶段摘要固定。
 - `sessions[]` 每个执行日一项。`execution_date` 是开盘处理日，`decision.signal_date` 是前一交易日，`decision.cutoff` 是该日收盘。首日开盘仅观察，`decision=null`。首日收盘的信号在第二项中，末日收盘后没有下一开盘，不追加虚构决策。
@@ -205,7 +247,7 @@ python -m pytest -q tests/test_research_trace.py tests/test_research_insufficien
 
 ## 账户含义
 
-前一收盘的完整五维分数决定下一声明交易日开盘的目标，固定最多一只股票、100 股；先卖后买，卖出未成交时不增加第二持仓，保留现有 T+1、整手、涨跌停、容量、可用现金、佣金、印花税和滑点规则。未知成交事实导致该尝试失败，拒单和未成交保留在订单证据中。
+前一收盘的完整五维分数决定下一声明交易日开盘的目标。每组最多持有一只股票，原方案固定 100 股，验证期可选的预算组按上述规则确定股数。先卖后买，卖出未成交时不增加第二持仓，保留现有 T+1、整手、涨跌停、容量、可用现金、佣金、印花税和滑点规则。未知成交事实导致该尝试失败，拒单和未成交保留在订单证据中。
 
 验证与测试各自从相同本金和空仓开始，阶段首日只观察；不从验证段继承资金、持仓或信号。期末按 raw 收盘价估值，不强制平仓，因此不含假设清仓费用。现金基准净资产等于初始本金。
 

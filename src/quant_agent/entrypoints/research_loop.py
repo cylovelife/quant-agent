@@ -47,7 +47,7 @@ def main(request_path: str) -> int:
 
 
 def worker() -> int:
-    from quant_agent.application.research.loop_account import evaluate_account
+    from quant_agent.application.research.loop_account import evaluate_account, evaluate_pair
     from quant_agent.application.research.loop_data import check_phase, read_artifact
 
     try:
@@ -56,13 +56,18 @@ def worker() -> int:
         check_phase(data, payload["phase"], payload["split"])
         if data["instruments"] != payload["instruments"]:
             raise ValueError("phase universe differs from registration")
-        accounts = [
-            evaluate_account(data, item, payload["policy"], payload["initial_cash"])
-            for item in payload["candidates"]
-        ]
-        print(
-            json.dumps({"accounts": accounts, "candidates": payload["candidates"]}, allow_nan=False)
-        )
+        result = {"accounts": [], "candidates": payload["candidates"]}
+        for item in payload["candidates"]:
+            args = (data, item, payload["policy"], payload["initial_cash"])
+            if "sizing_comparison" in payload:
+                if payload["phase"] != "validation":
+                    raise ValueError("sizing comparison is validation only")
+                fixed, paired = evaluate_pair(*args, payload["sizing_comparison"])
+                result.setdefault("budget_accounts", []).append(paired)
+            else:
+                fixed = evaluate_account(*args)
+            result["accounts"].append(fixed)
+        print(json.dumps(result, allow_nan=False))
         return 0
     except Exception as exc:
         print(json.dumps({"error_type": type(exc).__name__, "error": str(exc)}, allow_nan=False))

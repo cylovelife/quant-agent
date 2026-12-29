@@ -109,6 +109,8 @@ def check_phase(data: dict, phase: str, split: dict) -> None:
         for field in ("open", "close"):
             if row[field] is None:
                 raise InsufficientDataError("positive cent-aligned raw prices required")
+            if type(row[field]) not in (str, int, float):
+                raise ValueError("positive cent-aligned raw prices required")
             number = Decimal(row[field])
             if (
                 not number.is_finite()

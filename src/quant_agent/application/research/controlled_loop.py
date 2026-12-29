@@ -35,9 +35,11 @@ from quant_agent.domain.research.decision import (
     judge_candidate,
 )
 from quant_agent.domain.research.decision_trace import TARGET_QUANTITY, summarize_decisions
+from quant_agent.domain.research.sizing import BUDGET_RESULT_VERSION, EntryBudget, RawPrices
+from quant_agent.domain.research.sizing_comparison import summarize_sizing
 from quant_agent.domain.research.validation import configured_boundaries
 from quant_agent.domain.trading.execution import policy_from_definition
-from quant_agent.infrastructure.persistence.snapshots import publish_snapshot
+from quant_agent.infrastructure.persistence.snapshots import Frames, publish_snapshot
 from quant_agent.runtime.paths import SOURCE_ROOT
 
 FORMAT = CONTROLLED_FORMAT
@@ -45,7 +47,7 @@ FORMAT = CONTROLLED_FORMAT
 
 def _check_protocol(manifest: dict) -> None:
     """Validate the frozen contract without opening either phase artifact."""
-    if set(manifest) != {
+    if set(manifest) - {"sizing_comparison"} != {
         "format",
         "validation",
         "test",
@@ -73,10 +75,14 @@ def _check_protocol(manifest: dict) -> None:
         raise ValueError("unique finite candidates including default required")
     if any(name not in LONG_SCHEMES for name in names):
         raise ValueError("only built-in long weight schemes supported")
+    if isinstance(manifest["initial_cash"], bool):
+        raise ValueError("positive cent-aligned initial cash required")
     cash = Decimal(manifest["initial_cash"])
     if not cash.is_finite() or not 0 < cash <= Decimal("1e12") or cash % Decimal("0.01"):
         raise ValueError("positive cent-aligned initial cash required")
     policy = policy_from_definition(manifest["policy"])
+    if "sizing_comparison" in manifest:
+        EntryBudget.parse(manifest["sizing_comparison"], cash, policy)
     if policy.effective_from > manifest["split"]["validation_start"]:
         raise ValueError("policy must be effective before validation")
     for phase in ("validation", "test"):
@@ -163,6 +169,31 @@ def register(registry_path: Path, manifest_path: Path) -> dict:
     return result
 
 
+def _managed_account(result: dict, key: str, scheme: str) -> dict:
+    reported = result.get(key)
+    if (
+        not isinstance(reported, list)
+        or len(reported) != 1
+        or not isinstance(reported[0], dict)
+        or reported[0].get("scheme") != scheme
+    ):
+        raise ValueError("managed validation account differs from frozen candidate")
+    return reported[0]
+
+
+def _evidence(cid: str, account: dict) -> CandidateEvidence:
+    score = Decimal(account["net_assets"])
+    if not score.is_finite():
+        raise ValueError("nonfinite validation score")
+    return CandidateEvidence(
+        cid,
+        account["scheme"],
+        len(account["curve"]),
+        sum(order["status"] == "filled" for order in account["orders"]),
+        score,
+    )
+
+
 class ResearchLoop:
     """Only built-in, frozen candidate execution; no code, account or data adapter hooks."""
 
@@ -209,6 +240,8 @@ class ResearchLoop:
             "policy": protocol["policy"],
             "initial_cash": protocol["initial_cash"],
         }
+        if phase == "validation" and "sizing_comparison" in protocol:
+            payload["sizing_comparison"] = protocol["sizing_comparison"]
         timeout = protocol["budget"]["max_attempt_seconds"] - (time.monotonic() - started)
         if timeout <= 0:
             raise TimeoutError("phase preparation exceeded budget")
@@ -278,19 +311,18 @@ class ResearchLoop:
             _, frames = self.registry.managed_result_with_snapshot(
                 eid, cid, self.attempt_id(eid, cid, "validation"), "validation"
             )
-        # Registration requires every instrument on every validation session.
-        # Anchor even identical, jointly truncated account curves to that calendar.
-        sessions = tuple(next(iter(frames.values()))["date"].dt.strftime("%Y-%m-%d"))
-        review, _ = self._validation_review(eid, behavior_sessions=sessions)
+        review, _ = self._validation_review(eid, frames=frames)
         return {"validation": results, **review}
 
     def _validation_review(
-        self, eid: str, *, behavior_sessions: tuple[str, ...] | None = None
+        self, eid: str, *, frames: Frames | None = None
     ) -> tuple[dict, tuple[str, dict] | None]:
         """Derive a decision from immutable managed validation evidence only."""
         state, protocol, definitions = self._context(eid)
         evidence = []
         accounts = []
+        paired = []
+        policy_id = state["identity"]["cost"]["policy_id"]
         for definition in definitions:
             cid = digest(canonical_json(definition))
             result = self.registry.managed_result(
@@ -302,28 +334,26 @@ class ResearchLoop:
                 protocol["validation"]["sha256"],
             ) or result.get("candidates") != [definition]:
                 raise ValueError("managed validation differs from frozen intent")
-            reported = result.get("accounts")
+            account = _managed_account(result, "accounts", definition["scheme"])
             if (
-                not isinstance(reported, list)
-                or len(reported) != 1
-                or not isinstance(reported[0], dict)
-                or reported[0].get("scheme") != definition["scheme"]
+                "sizing_comparison" in account
+                or account.get("result_version") == BUDGET_RESULT_VERSION
             ):
-                raise ValueError("managed validation account differs from frozen candidate")
-            account = reported[0]
+                raise ValueError("budget account cannot replace fixed account")
+            if "sizing_comparison" in protocol:
+                other = _managed_account(result, "budget_accounts", definition["scheme"])
+                if (
+                    other.get("sizing_comparison") != protocol["sizing_comparison"]
+                    or type(other.get("result_version")) is not int
+                    or other.get("result_version") != BUDGET_RESULT_VERSION
+                    or other.get("policy_id") != policy_id
+                ):
+                    raise ValueError("managed budget account differs from frozen sizing or cost")
+                paired.append(other)
+            elif "budget_accounts" in result:
+                raise ValueError("unexpected budget accounts")
             accounts.append(account)
-            score = Decimal(account["net_assets"])
-            if not score.is_finite():
-                raise ValueError("nonfinite validation score")
-            evidence.append(
-                CandidateEvidence(
-                    cid,
-                    definition["scheme"],
-                    len(account["curve"]),
-                    sum(order["status"] == "filled" for order in account["orders"]),
-                    score,
-                )
-            )
+            evidence.append(_evidence(cid, account))
         baseline = next(item.net_assets for item in evidence if item.scheme == "default")
         policy = ScientificPolicy.parse(protocol["scientific_policy"])
         decisions = [
@@ -364,23 +394,47 @@ class ResearchLoop:
             "independent_new_samples": 0,
         }
         winner = max(eligible, key=lambda item: item[0])[1:] if eligible else None
-        if behavior_sessions is not None:
-            review["behavior_summary"] = summarize_behavior(
-                evidence,
-                accounts,
-                sessions=behavior_sessions,
-                initial_cash=Decimal(protocol["initial_cash"]),
-                policy_id=state["identity"]["cost"]["policy_id"],
-                policy_version=protocol["policy"]["version"],
-            )
+        if frames is not None:
+            # Anchor even jointly truncated curves to the checked registration snapshot.
+            sessions = tuple(next(iter(frames.values()))["date"].dt.strftime("%Y-%m-%d"))
+            cash = Decimal(protocol["initial_cash"])
+            shared = {
+                "sessions": sessions,
+                "initial_cash": cash,
+                "policy_id": policy_id,
+                "policy_version": protocol["policy"]["version"],
+            }
+            review["behavior_summary"] = summarize_behavior(evidence, accounts, **shared)
             review["decision_summary"] = summarize_decisions(
                 definitions,
                 accounts,
-                sessions=behavior_sessions,
+                sessions=sessions,
                 universe={(market, code) for market, code, _ in state["identity"]["universe"]},
                 factors=set(state["identity"]["features"]),
                 behavior=review["behavior_summary"],
             )
+            if paired:
+                budget = EntryBudget.parse(
+                    protocol["sizing_comparison"], cash, policy_from_definition(protocol["policy"])
+                )
+                review["sizing_summary"] = summarize_sizing(
+                    accounts,
+                    paired,
+                    budget=budget,
+                    initial_cash=cash,
+                    prices={
+                        (day.strftime("%Y-%m-%d"), code): RawPrices(
+                            Decimal(str(opening)), Decimal(str(close))
+                        )
+                        for (_, code, _), frame in frames.items()
+                        for day, opening, close in frame[["date", "open", "close"]].itertuples(
+                            index=False, name=None
+                        )
+                    },
+                    decisions=review["decision_summary"],
+                    behavior=review["behavior_summary"],
+                    budget_behavior=summarize_behavior(evidence, paired, **shared),
+                )
         return review, winner
 
     def status(self, eid: str) -> dict:
