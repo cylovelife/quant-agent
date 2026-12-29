@@ -23,6 +23,62 @@ python -m pytest -q tests/test_research_trace.py tests/test_research_insufficien
 
 后续将 `manifest` 换成 `experiment_id`，依次执行 `validate`、`lock`、`test`；`status` 只读。路径相对请求文件，manifest 内路径相对 manifest 文件。CLI 执行失败退出码为 2，包括回读已失败测试；科学判定停止为正常完成（退出码 0），调用方必须检查 `research_state`，不能仅凭退出码推进。`status` 返回结果中的 JSON 字段供审计，不触发执行。
 
+## 一次卖出失败后的持仓与资金（第四轮，2026-12-29）
+
+**一次卖单未成交后，持仓可以恢复，资金差也可能保留下来。** 构造验证只把 `quality_first` 在 08-05 卖出 600001 时的开盘容量从 10000 股降到 0 股。两本账在 08-04 收盘已有相同持仓与换仓计划。正常组卖出并买入 600002，扰动组卖单因 `opening_capacity_insufficient` 未成交，仍持有 600001，买单因 `position_not_closed` 未提交。后续每次开盘仍由前一收盘信号和各自的实际持仓决定，不补成交、不自动延续旧单。
+
+### 复现
+
+在项目根目录用独立的新输出目录运行。示例脚本只用新建的构造数据，在登记前移走构造测试文件，依次调用公开 CLI 的 `register → validate → validate → status`，每个实验共 3 次候选验证、0 次测试、无锁定。查看 `summary.json` 和 `validate-receipt.json`。
+
+~~~bash
+python tests/offline_research_perturbation.py --output reports/sell-reversal
+python tests/offline_research_perturbation.py --output reports/sell-multi --scenario multi --target-notional 5000.00
+python tests/offline_research_perturbation.py --output reports/sell-truncated --scenario truncated
+python -m pytest -q tests/test_research_perturbation.py
+~~~
+
+不传 `--target-notional` 时扰动固定 100 股方案。传入金额时扰动第三轮预算组，和同金额、同信号的正常预算账户比较。各场景把共同的因子、价格、日历和本金预先写入构造输入，同一对账户间只有一次容量变化。下表的差额均为**扰动组减正常组**，单位为元。除 `relapse` 的本金为 1100 元外，均为 10000 元。偏离日数只计算首次连续偏离。
+
+| 场景 | 方案 | 偏离日数 | 首次恢复 | 期末现金差 | 期末净资产差 | 解释 |
+|---|---|---:|---|---:|---:|---|
+| `reversal` | 100 股 | 1 | 08-06 | 45.03 | 45.03 | 信号转回原股，扰动组继续持有，正常组换回原股。 |
+| `persistent` | 100 股 | 1 | 08-06 | 20.00 | 20.00 | 换仓信号持续，扰动组下一开盘才完成换仓。 |
+| `adverse` | 100 股 | 1 | 08-06 | -59.96 | -59.96 | 换仓信号持续，延迟卖出时原股开盘价更低。 |
+| `multi` | 5000 元 | 2 | 08-07 | 92.48 | 92.48 | 08-06 都持有 600002，正常组 500 股，扰动组 400 股，次日才同时持有 600001 各 400 股。 |
+| `truncated` | 100 股 | 1 | 未恢复 | -27.47 | 12.53 | 观察止于卖出失败当日，期末仍持有不同的股票。 |
+| `relapse` | 100 股 | 1 | 08-06 | -1035.98 | 39.02 | 08-07 正常组现金不足，扰动组能买入，累计偏离 2 日。 |
+
+### 冻结一个执行条件
+
+沿用 `synthetic_long_weights_v1` 和 `run.py --research-loop REQUEST_JSON`。下例为 manifest 的新增可选字段，其余字段保持原协议。
+
+~~~json
+{
+  "execution_perturbation": {
+    "version": "sell_capacity_v1",
+    "scheme": "quality_first",
+    "arm": "fixed_100",
+    "execution_date": "2026-08-05",
+    "code": "600001",
+    "opening_capacity": 0
+  }
+}
+~~~
+
+- 必须预先指定一个候选、一个方案、一个验证交易日和一个代码。`arm` 可选 `fixed_100` 或已登记 `sizing_comparison` 的 `entry_budget`。`opening_capacity` 是替换后的整股数，必须是非负整数，且小于原值。未知原容量或来源类别不明按数据不足拒绝，不能用零补齐。
+- 正常组在指定位置须确实有一笔成交的卖单，新容量须小于卖出量。指定买单、原卖单本就失败或新容量仍足以成交，均无法构成该实验，候选尝试失败，不自动改选另一笔。只有实际触发容量不足的未成交单才进入对照。其他交易继续执行完整撮合规则。
+- 扰动账户与正常账户共用本次受控验证的阶段文件、排名和时间预算，使用独立临时账本。只有指定候选的验证 worker 多运行一个账户。任一分支缺少必需的成交事实会保留失败尝试，重放不重试。测试 worker 不接收扰动参数。科学判定和锁定仍只依据原固定账户。
+
+### 核对回执
+
+`validate` 的 `perturbation_summary.version=1` 提供以下字段。原始扰动账户位于对应的 `validation[].details.perturbed_account`，与 `accounts[0]` 或 `budget_accounts[0]` 配对。`status / lock / test` 不附加扰动摘要。
+
+- `policy` 和 `event` 给出候选、方案、日期、代码、原容量、变更后容量、卖出股数、失败原因及跳过的买入代码。`trajectory[]` 对齐全部声明交易日，列明日终标的、股数、现金、净资产和持仓是否一致。仅支持境内主板、单持仓，双方均空仓也算持仓一致。相同股数与代码不保证批次、现金或净资产相同。
+- `first_deviation_date` 是首次持仓不同的交易日。`deviation_sessions` 含首个偏离日，不含首次恢复日，按交易日历计数。`first_recovery_date` 是之后首次持仓一致的日期。若到 `observed_through` 都没有恢复，`recovery_status=not_recovered`，恢复日为 `null`，日数仅覆盖已观察区间。首次恢复后仍可能再次偏离，另查 `total_deviation_sessions` 和 `end_positions_equal`。
+- `reference` 和 `perturbed` 分别给出期末现金、按 raw 收盘估值的净资产与累计费用。`perturbed_minus_reference` 为同名金额之差。期末不强制卖出，不重复扣除费用或滑点。上述差额描述具体构造路径，不外推策略收益或失败概率。
+- 比较前核对冻结身份、信号和下单计划，校验事件前请求与成交、实际股数、现金及价格。`original_facts_id` 来自原阶段文件中两组已提交订单对应的开盘事实。将唯一被改动的容量复原后，事实摘要须一致。身份不符拒绝受控结果，仅诊断明细缺失或矛盾时返回 `not_comparable` 和原因，不推断恢复时间。
+
 ## 固定 100 股与同资金预算对照（第三轮，2026-12-29）
 
 **验证时可以同时观察两种下单量，筛选、锁定和一次性测试始终使用固定 100 股。** 第一条演示命令保留原行为，第二条为所有验证候选设置相同的开仓名义预算。5000 元仅用于示例，协议没有默认金额。要启用对照，在新登记的 manifest 中显式加入以下字段。

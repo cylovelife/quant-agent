@@ -207,6 +207,21 @@ def _curve_paths(
     )
 
 
+def account_paths(
+    account: dict,
+    *,
+    sessions: tuple[str, ...],
+    initial_cash: Decimal,
+    policy_id: str,
+    policy_version: str,
+) -> tuple[tuple, tuple]:
+    """Validate a single managed ledger against its frozen calendar, capital and costs."""
+    return (
+        _curve_paths(account, sessions, initial_cash),
+        _order_paths(account, sessions, initial_cash, policy_id, policy_version),
+    )
+
+
 def compare_paths(paths: dict[str, tuple], sessions: tuple[str, ...]) -> dict:
     """Group complete economic paths and date their first differences from default."""
     groups = defaultdict(list)
@@ -276,9 +291,12 @@ def summarize_behavior(
             # Match the isolated worker's decimal context even on replay by a
             # Python caller with different precision or rounding.
             with localcontext(Context(prec=28, rounding=ROUND_HALF_EVEN)):
-                positions, assets, exposure = _curve_paths(account, sessions, initial_cash)
-                requests, executions, costs = _order_paths(
-                    account, sessions, initial_cash, policy_id, policy_version
+                (positions, assets, exposure), (requests, executions, costs) = account_paths(
+                    account,
+                    sessions=sessions,
+                    initial_cash=initial_cash,
+                    policy_id=policy_id,
+                    policy_version=policy_version,
                 )
         except _NotComparable as exc:
             reason = str(exc)

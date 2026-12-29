@@ -5,7 +5,7 @@
 
 from decimal import ROUND_HALF_EVEN, Context, Decimal, DecimalException, localcontext
 
-from quant_agent.domain.research.decision_trace import check_budget_trace
+from quant_agent.domain.research.decision_trace import check_alternate_trace
 from quant_agent.domain.research.sizing import EntryBudget, RawPrices
 
 
@@ -16,7 +16,7 @@ def _difference(paired: dict, fixed: dict, asset_key: str) -> dict:
     }
 
 
-def _day(
+def audited_session(
     account: dict, i: int, prices: dict[tuple[str, str], RawPrices], budget: EntryBudget | None
 ) -> dict:
     """Check the position and cash movements before reporting realized exposure and spend."""
@@ -33,6 +33,14 @@ def _day(
         if link["order_index"] is None:
             continue
         order = account["orders"][link["order_index"]]
+        instrument = order["instrument"]
+        if (
+            order["execution_phase"] != "open"
+            or not isinstance(instrument, dict)
+            or (instrument["market"], instrument["code"], instrument["profile"])
+            != (order["market"], order["code"], "cn_mainboard")
+        ):
+            raise ValueError("opening_instrument_mismatch")
         if Decimal(str(order["raw_open"])) != prices[point["date"], order["code"]].opening:
             raise ValueError("raw_open_mismatch")
         fee = Decimal(str(order["fees"]["total"]))
@@ -44,8 +52,19 @@ def _day(
             or Decimal(str(order["cash_after"])) != cash + delta
         ):
             raise ValueError("order_cash_mismatch")
+        before = positions.get(order["code"], 0)
+        change = order["filled_quantity"] * (1 if order["side"] == "buy" else -1)
+        quantities = (order["quantity_before"], order["quantity_delta"], order["quantity_after"])
+        if any(type(q) is not int for q in quantities) or quantities != (
+            before,
+            change,
+            before + change,
+        ):
+            raise ValueError("order_quantity_mismatch")
         if order["status"] != "filled":
             continue
+        if order["reason"] != "simulated_open_fill":
+            raise ValueError("fill_reason_mismatch")
         if not isinstance(order["session_facts"], dict):
             raise ValueError("invalid_session_facts")
         capacity = order["session_facts"]["opening_capacity"]
@@ -97,13 +116,13 @@ def _day(
 def _signals(
     fixed: dict, paired: dict, budget: EntryBudget, prices: dict[tuple[str, str], RawPrices]
 ) -> list[dict]:
-    check_budget_trace(fixed, paired, budget, prices)
+    check_alternate_trace(fixed, paired, budget, prices)
     rows = []
     for i, entry in enumerate(fixed["decision_trace"]["sessions"][1:], start=1):
         decision = entry["decision"]
         code = decision["target"]["code"]
-        control = _day(fixed, i, prices, None)
-        comparison = _day(paired, i, prices, budget)
+        control = audited_session(fixed, i, prices, None)
+        comparison = audited_session(paired, i, prices, budget)
         rows.append(
             {
                 "signal_date": decision["signal_date"],

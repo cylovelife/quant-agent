@@ -187,11 +187,14 @@ def _decision_paths(
     }, tuple(inputs)
 
 
-def check_budget_trace(
-    fixed: dict, paired: dict, budget: EntryBudget, prices: dict[tuple[str, str], RawPrices]
+def check_alternate_trace(
+    control: dict,
+    paired: dict,
+    budget: EntryBudget | None,
+    prices: dict[tuple[str, str], RawPrices],
 ) -> None:
-    """Anchor to the checked fixed trace, registered raw closes and this ledger's own positions."""
-    reference = fixed["decision_trace"]
+    """Anchor to the checked control trace, registered raw closes and this ledger's positions."""
+    reference = control["decision_trace"]
     trace = _object(paired["decision_trace"])
     if any(
         canonical_json(trace[k]) != canonical_json(reference[k])
@@ -214,10 +217,19 @@ def check_budget_trace(
             raise _TraceMismatch("signal_mismatch")
         code = signal["target"]["code"]
         positions = paired["curve"][i]["positions"]
-        quantity, sizing = budget.size(code, prices[signal["signal_date"], code].close, positions)
+        if budget is None:
+            quantity = TARGET_QUANTITY
+            if "sizing" in decision:
+                raise _TraceMismatch("unexpected_sizing")
+        else:
+            quantity, sizing = budget.size(
+                code, prices[signal["signal_date"], code].close, positions
+            )
+            if canonical_json(decision["sizing"]) != canonical_json(sizing):
+                raise _TraceMismatch("sizing_mismatch")
         target = {**signal["target"], "quantity": quantity}
         actual = _object(decision["target"])
-        if type(actual["quantity"]) is not int or actual != target or decision["sizing"] != sizing:
+        if type(actual["quantity"]) is not int or actual != target:
             raise _TraceMismatch("sizing_mismatch")
         plans = plan_orders(positions, target)
         if decision["planned_orders"] != plans:

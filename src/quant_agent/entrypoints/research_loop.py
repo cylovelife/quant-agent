@@ -47,8 +47,13 @@ def main(request_path: str) -> int:
 
 
 def worker() -> int:
-    from quant_agent.application.research.loop_account import evaluate_account, evaluate_pair
+    from quant_agent.application.research.loop_account import (
+        evaluate_account,
+        evaluate_pair,
+        evaluate_perturbation,
+    )
     from quant_agent.application.research.loop_data import check_phase, read_artifact
+    from quant_agent.domain.research.perturbation import SellCapacity
 
     try:
         payload = json.load(sys.stdin)
@@ -57,6 +62,10 @@ def worker() -> int:
         if data["instruments"] != payload["instruments"]:
             raise ValueError("phase universe differs from registration")
         result = {"accounts": [], "candidates": payload["candidates"]}
+        if "execution_perturbation" in payload and (
+            payload["phase"] != "validation" or len(payload["candidates"]) != 1
+        ):
+            raise ValueError("perturbation requires a single validation candidate")
         for item in payload["candidates"]:
             args = (data, item, payload["policy"], payload["initial_cash"])
             if "sizing_comparison" in payload:
@@ -67,6 +76,10 @@ def worker() -> int:
             else:
                 fixed = evaluate_account(*args)
             result["accounts"].append(fixed)
+            if "execution_perturbation" in payload:
+                point = SellCapacity.parse(payload["execution_perturbation"])
+                reference = fixed if point.arm == "fixed_100" else result["budget_accounts"][0]
+                result["perturbed_account"] = evaluate_perturbation(*args, point, reference)
         print(json.dumps(result, allow_nan=False))
         return 0
     except Exception as exc:

@@ -34,7 +34,12 @@ from quant_agent.domain.research.decision import (
     ScientificPolicy,
     judge_candidate,
 )
-from quant_agent.domain.research.decision_trace import TARGET_QUANTITY, summarize_decisions
+from quant_agent.domain.research.decision_trace import (
+    RESULT_VERSION,
+    TARGET_QUANTITY,
+    summarize_decisions,
+)
+from quant_agent.domain.research.perturbation import SellCapacity, summarize_perturbation
 from quant_agent.domain.research.sizing import BUDGET_RESULT_VERSION, EntryBudget, RawPrices
 from quant_agent.domain.research.sizing_comparison import summarize_sizing
 from quant_agent.domain.research.validation import configured_boundaries
@@ -47,7 +52,7 @@ FORMAT = CONTROLLED_FORMAT
 
 def _check_protocol(manifest: dict) -> None:
     """Validate the frozen contract without opening either phase artifact."""
-    if set(manifest) - {"sizing_comparison"} != {
+    if set(manifest) - {"sizing_comparison", "execution_perturbation"} != {
         "format",
         "validation",
         "test",
@@ -83,6 +88,16 @@ def _check_protocol(manifest: dict) -> None:
     policy = policy_from_definition(manifest["policy"])
     if "sizing_comparison" in manifest:
         EntryBudget.parse(manifest["sizing_comparison"], cash, policy)
+    if "execution_perturbation" in manifest:
+        point = SellCapacity.parse(manifest["execution_perturbation"])
+        if (
+            point.scheme not in names
+            or (point.arm == "entry_budget" and "sizing_comparison" not in manifest)
+            or not manifest["split"]["validation_start"]
+            < point.execution_date
+            < manifest["split"]["test_start"]
+        ):
+            raise ValueError("perturbation must target a declared arm and validation session")
     if policy.effective_from > manifest["split"]["validation_start"]:
         raise ValueError("policy must be effective before validation")
     for phase in ("validation", "test"):
@@ -132,6 +147,27 @@ def _spec(manifest: dict, instruments: list[dict]) -> dict:
     }
 
 
+def _check_capacity(point: SellCapacity, data: dict) -> None:
+    if point.execution_date not in data["sessions"][2:]:
+        raise ValueError("perturbation requires an opening after the first possible purchase")
+    row = next(
+        (r for r in data["rows"] if (r["date"], r["code"]) == (point.execution_date, point.code)),
+        None,
+    )
+    if row is None:
+        raise ValueError("perturbation must target a registered instrument")
+    facts = row["facts"]
+    original = facts["opening_capacity"]
+    if (
+        type(original) is not int
+        or original < 0
+        or facts["capacity_kind"] not in ("assumed", "observed")
+    ):
+        raise InsufficientDataError("perturbation requires known opening capacity")
+    if point.opening_capacity >= original:
+        raise ValueError("perturbation must reduce opening capacity")
+
+
 def register(registry_path: Path, manifest_path: Path) -> dict:
     """Freeze finite candidates and an opaque test digest without reading the test."""
     manifest_path = Path(manifest_path).resolve()
@@ -143,6 +179,8 @@ def register(registry_path: Path, manifest_path: Path) -> dict:
     _check_protocol(manifest)
     data = read_artifact(manifest["validation"])
     check_phase(data, "validation", manifest["split"])
+    if "execution_perturbation" in manifest:
+        _check_capacity(SellCapacity.parse(manifest["execution_perturbation"]), data)
     frames = snapshot_frames(data)
     registry_path = Path(registry_path).resolve()
     registry_path.parent.mkdir(parents=True, exist_ok=True)
@@ -179,6 +217,34 @@ def _managed_account(result: dict, key: str, scheme: str) -> dict:
     ):
         raise ValueError("managed validation account differs from frozen candidate")
     return reported[0]
+
+
+def _managed_perturbation(result: dict, protocol: dict, scheme: str, policy_id: str) -> dict | None:
+    point = protocol.get("execution_perturbation")
+    if not point or point["scheme"] != scheme:
+        if "perturbed_account" in result:
+            raise ValueError("unexpected perturbed account")
+        return None
+    account = result.get("perturbed_account")
+    sized = point["arm"] == "entry_budget"
+    if (
+        not isinstance(account, dict)
+        or account.get("scheme") != scheme
+        or canonical_json(account.get("execution_perturbation")) != canonical_json(point)
+        or account.get("policy_id") != policy_id
+        or account.get("promotion_allowed") is not False
+        or type(account.get("independent_new_samples")) is not int
+        or account["independent_new_samples"] != 0
+        or "total_return" not in account
+        or account["total_return"] is not None
+        or account.get("corporate_action_coverage") != "unverified"
+        or type(account.get("result_version")) is not int
+        or account["result_version"] != (BUDGET_RESULT_VERSION if sized else RESULT_VERSION)
+        or ("sizing_comparison" in account) != sized
+        or (sized and account["sizing_comparison"] != protocol["sizing_comparison"])
+    ):
+        raise ValueError("managed perturbed account differs from frozen intent")
+    return account
 
 
 def _evidence(cid: str, account: dict) -> CandidateEvidence:
@@ -242,6 +308,9 @@ class ResearchLoop:
         }
         if phase == "validation" and "sizing_comparison" in protocol:
             payload["sizing_comparison"] = protocol["sizing_comparison"]
+        point = protocol.get("execution_perturbation")
+        if phase == "validation" and point and definitions[0]["scheme"] == point["scheme"]:
+            payload["execution_perturbation"] = point
         timeout = protocol["budget"]["max_attempt_seconds"] - (time.monotonic() - started)
         if timeout <= 0:
             raise TimeoutError("phase preparation exceeded budget")
@@ -322,6 +391,7 @@ class ResearchLoop:
         evidence = []
         accounts = []
         paired = []
+        perturbed = None
         policy_id = state["identity"]["cost"]["policy_id"]
         for definition in definitions:
             cid = digest(canonical_json(definition))
@@ -336,14 +406,16 @@ class ResearchLoop:
                 raise ValueError("managed validation differs from frozen intent")
             account = _managed_account(result, "accounts", definition["scheme"])
             if (
-                "sizing_comparison" in account
+                "execution_perturbation" in account
+                or "sizing_comparison" in account
                 or account.get("result_version") == BUDGET_RESULT_VERSION
             ):
-                raise ValueError("budget account cannot replace fixed account")
+                raise ValueError("alternate account cannot replace fixed account")
             if "sizing_comparison" in protocol:
                 other = _managed_account(result, "budget_accounts", definition["scheme"])
                 if (
-                    other.get("sizing_comparison") != protocol["sizing_comparison"]
+                    "execution_perturbation" in other
+                    or other.get("sizing_comparison") != protocol["sizing_comparison"]
                     or type(other.get("result_version")) is not int
                     or other.get("result_version") != BUDGET_RESULT_VERSION
                     or other.get("policy_id") != policy_id
@@ -352,6 +424,9 @@ class ResearchLoop:
                 paired.append(other)
             elif "budget_accounts" in result:
                 raise ValueError("unexpected budget accounts")
+            alternate = _managed_perturbation(result, protocol, definition["scheme"], policy_id)
+            if alternate is not None:
+                perturbed = alternate
             accounts.append(account)
             evidence.append(_evidence(cid, account))
         baseline = next(item.net_assets for item in evidence if item.scheme == "default")
@@ -413,6 +488,17 @@ class ResearchLoop:
                 factors=set(state["identity"]["features"]),
                 behavior=review["behavior_summary"],
             )
+            if paired or perturbed is not None:
+                prices = {
+                    (day.strftime("%Y-%m-%d"), code): RawPrices(
+                        Decimal(str(opening)), Decimal(str(close))
+                    )
+                    for (_, code, _), frame in frames.items()
+                    for day, opening, close in frame[["date", "open", "close"]].itertuples(
+                        index=False, name=None
+                    )
+                }
+            budget = None
             if paired:
                 budget = EntryBudget.parse(
                     protocol["sizing_comparison"], cash, policy_from_definition(protocol["policy"])
@@ -422,18 +508,24 @@ class ResearchLoop:
                     paired,
                     budget=budget,
                     initial_cash=cash,
-                    prices={
-                        (day.strftime("%Y-%m-%d"), code): RawPrices(
-                            Decimal(str(opening)), Decimal(str(close))
-                        )
-                        for (_, code, _), frame in frames.items()
-                        for day, opening, close in frame[["date", "open", "close"]].itertuples(
-                            index=False, name=None
-                        )
-                    },
+                    prices=prices,
                     decisions=review["decision_summary"],
                     behavior=review["behavior_summary"],
                     budget_behavior=summarize_behavior(evidence, paired, **shared),
+                )
+            if perturbed is not None:
+                point = SellCapacity.parse(protocol["execution_perturbation"])
+                index = protocol["candidates"].index(point.scheme)
+                sized = point.arm == "entry_budget"
+                review["perturbation_summary"] = summarize_perturbation(
+                    point,
+                    (paired if sized else accounts)[index],
+                    perturbed,
+                    candidate_id=evidence[index].candidate_id,
+                    reference_summary=review["sizing_summary" if sized else "decision_summary"],
+                    budget=budget if sized else None,
+                    prices=prices,
+                    **shared,
                 )
         return review, winner
 

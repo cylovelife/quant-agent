@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,6 +15,7 @@ import pandas as pd
 from quant_agent.application.paper.ledger import PaperLedger
 from quant_agent.application.research.loop_data import InsufficientDataError, require_factors
 from quant_agent.application.research.model_selection import long_weight_score
+from quant_agent.domain.market.serialization import canonical_json, digest
 from quant_agent.domain.research.decision_trace import (
     FACTOR_VERSION,
     RESULT_VERSION,
@@ -22,6 +24,7 @@ from quant_agent.domain.research.decision_trace import (
     plan_orders,
     session_outcome,
 )
+from quant_agent.domain.research.perturbation import SellCapacity
 from quant_agent.domain.research.sizing import BUDGET_RESULT_VERSION, EntryBudget
 from quant_agent.domain.trading.execution import (
     ExecutionPolicy,
@@ -92,12 +95,59 @@ def evaluate_pair(
     policy = policy_from_definition(policy_definition)
     budget = EntryBudget.parse(sizing_comparison, Decimal(initial_cash), policy)
     fixed = _simulate(data, candidate, policy, initial_cash)
-    rankings = {
-        day["decision"]["signal_date"]: day["decision"]["ranking"]
-        for day in fixed["decision_trace"]["sessions"][1:]
-    }
-    paired = _simulate(data, candidate, policy, initial_cash, rankings=rankings, budget=budget)
+    paired = _simulate(
+        data, candidate, policy, initial_cash, rankings=_rankings(fixed), budget=budget
+    )
     return fixed, paired
+
+
+def _rankings(account: dict) -> dict[str, list[dict]]:
+    return {
+        day["decision"]["signal_date"]: day["decision"]["ranking"]
+        for day in account["decision_trace"]["sessions"][1:]
+    }
+
+
+def evaluate_perturbation(
+    data: dict,
+    candidate: dict,
+    policy_definition: dict,
+    initial_cash: str,
+    point: SellCapacity,
+    reference: dict,
+) -> dict:
+    """Run one independent ledger from the same signals, changing one open fact only."""
+    if point.scheme != candidate["scheme"] or reference["scheme"] != point.scheme:
+        raise ValueError("perturbation candidate mismatch")
+    if ("sizing_comparison" in reference) != (point.arm == "entry_budget"):
+        raise ValueError("perturbation arm mismatch")
+    point.reference_sale(reference)
+    policy = policy_from_definition(policy_definition)
+    budget = None
+    if point.arm == "entry_budget":
+        budget = EntryBudget.parse(reference["sizing_comparison"], Decimal(initial_cash), policy)
+    alternate = _simulate(
+        data,
+        candidate,
+        policy,
+        initial_cash,
+        rankings=_rankings(reference),
+        budget=budget,
+        perturbation=point,
+    )
+    point.check_event(reference, alternate)
+    facts = {(r["date"], r["code"]): r["facts"] for r in data["rows"]}
+    originals = [
+        facts[o["execution_date"], o["code"]]
+        for account in (reference, alternate)
+        for o in account["orders"]
+    ]
+    return {
+        **alternate,
+        "execution_perturbation": asdict(point),
+        "policy_id": policy.policy_id,
+        "original_facts_id": digest(canonical_json(originals)),
+    }
 
 
 def _simulate(
@@ -108,6 +158,7 @@ def _simulate(
     *,
     rankings: dict[str, list[dict]] | None = None,
     budget: EntryBudget | None = None,
+    perturbation: SellCapacity | None = None,
 ) -> dict:
     instruments = {item["code"]: Instrument(**item) for item in data["instruments"]}
     rows = {(row["date"], row["code"]): row for row in data["rows"]}
@@ -155,6 +206,13 @@ def _simulate(
                         )
                         continue
                     row = rows[(day, code)]
+                    facts = row["facts"]
+                    if (
+                        perturbation is not None
+                        and side == "sell"
+                        and (day, code) == (perturbation.execution_date, perturbation.code)
+                    ):
+                        facts = {**facts, "opening_capacity": perturbation.opening_capacity}
                     quote = OpenQuote(
                         market="cn",
                         code=code,
@@ -164,7 +222,7 @@ def _simulate(
                         source="synthetic",
                         fetched_at=day + "T09:30:00+08:00",
                         data_version="synthetic_phase_v1",
-                        facts=SessionFacts(**row["facts"]),
+                        facts=SessionFacts(**facts),
                     )
                     order = Order(
                         order_id=f"{day}:{side}:{code}",
