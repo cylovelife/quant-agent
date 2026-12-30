@@ -126,7 +126,11 @@ def rolling_factor_ic(
     if not kline_map:
         return None
     horizon = int(horizon or params.get("backtest", {}).get("hold_days", 5))
-    panel = build_panel(kline_map, params, horizon)
+    return summarize_panel(build_panel(kline_map, params, horizon), horizon, min_obs)
+
+
+def summarize_panel(panel: pd.DataFrame, horizon: int, min_obs: int = MIN_OBS) -> "dict | None":
+    """Summarize fixed-horizon scores once the panel has been built."""
     if panel.empty:
         return None
 

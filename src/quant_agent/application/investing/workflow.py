@@ -27,10 +27,13 @@ import threading
 import time
 import traceback
 from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 import quant_agent.application.investing.portfolio as portfolio  # noqa: E402
+import quant_agent.application.investing.selection as screen_policy
 import quant_agent.application.investing.value_screening as vstrat  # noqa: E402
 import quant_agent.application.research.model_selection as msel  # noqa: E402
 import quant_agent.application.research.value_tracking as vtrack  # noqa: E402
@@ -43,6 +46,7 @@ import quant_agent.infrastructure.persistence.phase_cache as pc  # noqa: E402
 import quant_agent.infrastructure.persistence.store as store  # noqa: E402
 import quant_agent.infrastructure.reporting.investment as rpt  # noqa: E402
 from quant_agent.application.data_contracts import freeze_data_contract  # noqa: E402
+from quant_agent.application.investing.cohorts import evaluate_cohorts
 from quant_agent.application.investing.evaluation import (
     evaluate_previous,
     save_today_picks,
@@ -58,6 +62,7 @@ from quant_agent.domain.research.exit_model import (  # noqa: E402
     parameter_scan,
 )
 from quant_agent.domain.research.factors import rolling_factor_ic  # noqa: E402
+from quant_agent.domain.research.screening import evaluate_panel
 from quant_agent.domain.strategies.short_term import prefilter, score_candidates  # noqa: E402
 from quant_agent.domain.trading.labels import (  # noqa: E402
     LABEL_VERSION,
@@ -69,6 +74,7 @@ from quant_agent.infrastructure.market_data.datasources import akshare_source as
 from quant_agent.infrastructure.market_data.datasources import base as dsbase  # noqa: E402
 from quant_agent.infrastructure.market_data.datasources import sina_source as ss  # noqa: E402
 from quant_agent.infrastructure.market_data.datasources.base import drain_missing  # noqa: E402
+from quant_agent.infrastructure.persistence.snapshots import atomic_json
 from quant_agent.runtime.paths import WORKSPACE_ROOT
 
 ROOT = str(WORKSPACE_ROOT)
@@ -344,13 +350,9 @@ def _save_manifest(
         "date": datetime.now().strftime("%Y-%m-%d"),
         "version": params.get("version"),
         "weights": params.get("weights"),
-        "iteration": {
-            "updated": iter_info.get("updated"),
-            "correlations": iter_info.get("correlations"),
-            "tvals": iter_info.get("tvals"),
-            "significant": iter_info.get("significant"),
-            "samples": iter_info.get("samples"),
-        },
+        "iteration": {k: v for k, v in iter_info.items() if k != "screening"},
+        "screening": iter_info.get("screening"),
+        "settlement": {key: ev.get(key) for key in ("count", "pending", "unavailable", "skipped")},
         "factor_collinearity": {
             "max_abs": round(coll["max_abs"], 3) if coll else None,
             "flagged": coll["flagged"] if coll else [],
@@ -873,6 +875,70 @@ def run_new_sources_only() -> int:
     return 0 if ok else 1
 
 
+def _screen_diagnostics(
+    subset: dict, market: str | None, cfg: dict, params: dict, no_cache: bool
+) -> dict:
+    signature = pc.kline_signature(subset)
+    result = {}
+    if (cfg.get("exit_model") or {}).get("enabled", True):
+        try:
+            result["scan"] = cached_phase(
+                "param_scan",
+                lambda: parameter_scan(subset, params),
+                signature,
+                params,
+                {"market": market},
+                no_cache=no_cache,
+            )
+        except Exception as exc:
+            result["scan_error"] = str(exc)
+            log(f"  {market} 离场参数诊断失败 {exc}")
+    if market in SUPPORTED_MARKETS:
+        # Today's candidate universe is not a pre-registered test universe.
+        result["selection_status"] = "observation_only"
+    elif (cfg.get("model_select") or {}).get("enabled", True):
+        try:
+            result["selection"] = cached_phase(
+                "select_short",
+                lambda: msel.select_short(cfg, params, subset),
+                signature,
+                params,
+                {
+                    "market": market,
+                    "grid": (cfg.get("model_select") or {}).get("shorts"),
+                    "temporal_validation": cfg.get("temporal_validation"),
+                },
+                no_cache=no_cache,
+            )
+            if result["selection"] is None:
+                log(f"  {market} 缺少固定日期边界或样本不足，跳过选型")
+        except Exception as exc:
+            result["selection_error"] = str(exc)
+            log(f"  {market} 选型失败 {exc}")
+    return result
+
+
+def _signal_rows(today_picks: dict) -> list[dict]:
+    all_picks = []
+    for mkt, df in today_picks.items():
+        if df is None or df.empty:
+            continue
+        for _, r in df.iterrows():
+            pick = {
+                "code": str(r["code"]),
+                "name": str(r["name"]),
+                "market": mkt,
+                "score": float(r["score"]),
+                "mkt_id": r.get("mkt_id"),
+                "entry_price": float(r["price"]),
+            }
+            for f in ("f_boll", "f_rsi", "f_volume", "f_trend", "f_macd", "f_drawdown"):
+                if f in r and pd.notna(r[f]):
+                    pick[f] = float(r[f])
+            all_picks.append(pick)
+    return all_picks
+
+
 def run(args):
     # 配置先行：让 --db-stats / --csc-probe 也认 config.json 里的路径与开关
     try:
@@ -917,6 +983,7 @@ def run(args):
     # 单只标的要依次试 3 个源 + 重试 3 次，最坏 ≈153s，12 只就是半小时的静默等待。
     FETCH_BUDGET_SEC = float(cfg.get("fetch_budget_sec", 180))
     _fetch_budget = {}
+    wall_day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
     completed_asof = completed_date()
     fetched_dates = {}
 
@@ -1001,13 +1068,17 @@ def run(args):
         log("  中信建投数据源: 未启用（缺 CSC_API_KEY 或 QUANT_CSC=off）")
     today = data_date()
     signal_day = min(today, completed_asof)
+    after_close = signal_day == today == completed_asof == wall_day
     if signal_day != today:
         log(f"  v2日线信号与结算截止 {signal_day}；其他当日采集仍按 {today} 留档")
     if today != datetime.now().strftime("%Y-%m-%d"):
         log(f"  账期采用最新交易日 {today}（墙钟 {datetime.now():%Y-%m-%d} 尚未产生新行情）")
 
-    # 1) 迭代：结算历史信号的新增成熟标签 + 更新权重
-    ev, iter_info = {}, {"updated": False, "reason": "跳过"}
+    # 1) 结算新增成熟标签，保留调权门禁诊断，冻结自动调权。
+    ev, iter_info = (
+        {},
+        {"updated": False, "reason": "--no-eval 跳过结算与调权诊断" if run_short else "未运行短线"},
+    )
     if run_short and not args.no_eval:
         try:
             log("结算历史信号的成熟收益标签…")
@@ -1032,35 +1103,17 @@ def run(args):
                 min_samples=int(_it.get("min_samples", 20)),
                 lr=float(_it.get("lr", 0.25)),
                 min_days=int(_it.get("min_days", 20)),
+                apply=False,
             )
-            # 权重更新后重新加载
-            if iter_info.get("updated"):
-                with open(os.path.join(ROOT, "params", "params.json"), encoding="utf-8") as f:
-                    params = json.load(f)
-                log(f"  权重已更新至 v{params['version']}: {params['weights']}")
-                log(
-                    f"    证据口径: {iter_info.get('n_days')} 个交易日 / 名义 "
-                    f"{iter_info.get('samples')} 笔 → 有效样本量 "
-                    f"{iter_info.get('n_eff')}（ICC={iter_info.get('icc')}, "
-                    f"DEFF={iter_info.get('deff')}）"
-                )
-            else:
-                log(f"  权重未更新: {iter_info.get('reason')}")
-                if iter_info.get("n_days"):
-                    log(
-                        f"    证据口径: {iter_info['n_days']} 个有效交易日 / 名义 "
-                        f"{iter_info.get('nominal_samples')} 笔 → 有效样本量 "
-                        f"{iter_info.get('n_eff')}（ICC={iter_info.get('icc')}, "
-                        f"DEFF={iter_info.get('deff')}）"
-                    )
-                if iter_info.get("degenerate_days"):
-                    log(
-                        f"    已剔除退化日（全天 ret 恒为 0）: "
-                        f"{', '.join(iter_info['degenerate_days'][-5:])}"
-                    )
+            log(
+                f"  自动调权冻结，证据诊断 {iter_info.get('reason')}，有效交易日 {iter_info.get('n_days', 0)}，有效样本 {iter_info.get('n_eff', 0)}"
+            )
         except Exception as e:
+            iter_info["reason"] = "结算或调权诊断失败，见日志"
             log(f"  迭代评估失败(不影响主流程): {e}")
             traceback.print_exc()
+
+    iter_info.update(weights_frozen=True, settlement_enabled=run_short and not args.no_eval)
 
     # 1.5) Phase 1 新数据源。
     # 必须**每个交易日都跑到**——资金流与个股两融只给当日快照、上游不提供历史，
@@ -1099,6 +1152,7 @@ def run(args):
 
     # 2) 短线轨：抓取各市场快照 + 粗筛 + K线评分
     today_picks, summary = {}, {}
+    pools, screening, validation = {}, {}, {}
     observed_universe = {}
     universe_observation = {"kind": "observed_candidate_pool", "markets": {}}
     for mkt in markets if run_short else []:
@@ -1129,8 +1183,6 @@ def run(args):
             if mkt == "cn":
                 summary[mkt]["note"] = "跌幅榜Top400样本"
             log(f"  快照 {len(spot)} 条; 上涨占比 {summary[mkt]['up_ratio']:.1%}")
-            cand = prefilter(spot, mkt, cfg)
-            log(f"  粗筛后候选 {len(cand)} 只")
             budget = cfg["kline_budget"].get(mkt, 20)
             if args.quick:
                 budget = min(budget, 10)
@@ -1142,6 +1194,12 @@ def run(args):
                 if i == 1 or i == n or i % 5 == 0:
                     log(f"    抓取K线 {i}/{n}（已 {time.time() - _t:.0f}s）")
 
+            if mkt in SUPPORTED_MARKETS:
+                pool = screen_policy.rank_pool(spot, mkt, cfg, params, cached_kline, budget, _prog)
+                pools[mkt] = pool
+                log(f"  粗筛 {len(pool.filtered)} 只，进入评分观察范围 {len(pool.rated)} 只")
+                continue
+            cand = prefilter(spot, mkt, cfg)
             scored = score_candidates(cand, mkt, params, cached_kline, max_n=budget, progress=_prog)
             log(f"  评分通过 {len(scored)} 只")
             if scored.empty:
@@ -1160,22 +1218,6 @@ def run(args):
 
     # 3) 保存今日推荐（含因子分数，供明日迭代评估）
     all_picks = []
-    for mkt, df in today_picks.items():
-        if df is None or df.empty:
-            continue
-        for _, r in df.iterrows():
-            pick = {
-                "code": str(r["code"]),
-                "name": str(r["name"]),
-                "market": mkt,
-                "score": float(r["score"]),
-                "mkt_id": r.get("mkt_id"),
-                "entry_price": float(r["price"]),
-            }
-            for f in ("f_boll", "f_rsi", "f_volume", "f_trend", "f_macd", "f_drawdown"):
-                if f in r and pd.notna(r[f]):
-                    pick[f] = float(r[f])
-            all_picks.append(pick)
     data_context, existing_book = None, None
     if run_short:
         try:
@@ -1183,7 +1225,7 @@ def run(args):
             if cfg.get("exit_model", {}).get("enabled", True):
                 existing_book = portfolio.load_book()
                 held = existing_book.get("positions", [])
-                if not held:
+                if after_close and not held:
                     prior = portfolio.latest_picks_file(before=signal_day)
                     if prior:
                         with open(prior, encoding="utf-8") as stream:
@@ -1218,32 +1260,34 @@ def run(args):
             data_context = {"series": {}, "error": str(exc), "asof": signal_day}
             log(f"  数据冻结失败，暂停新增信号及持仓价格结算: {exc}")
             traceback.print_exc()
-        for market in SUPPORTED_MARKETS:
-            candidates = today_picks.get(market)
-            if candidates is not None and not candidates.empty:
-                allowed = (
-                    candidates["code"]
-                    .astype(str)
-                    .map(
-                        lambda code: data_context["series"]
-                        .get(f"{market}:{code}", {})
-                        .get("new_signal_allowed", False)
-                    )
+        if pools:
+            selected, screening = screen_policy.run_screen(
+                pools, kline_cache, data_context, params, cfg, wall_day, bt_limit=bt_top_n
+            )
+            today_picks.update(selected)
+            validation = screen_policy.validation_bars(pools, kline_cache, data_context)
+            for market, info in screening["markets"].items():
+                log(f"  {market} 达标 {info['admitted']}，入选 {info['selected']}")
+            if screening["record_id"]:
+                atomic_json(
+                    Path(ROOT) / "state" / "screening" / (screening["record_id"] + ".json"),
+                    screening,
                 )
-                today_picks[market] = candidates.loc[allowed].copy()
+        all_picks = _signal_rows(today_picks)
         picks_path = save_today_picks(
             all_picks,
             summary,
             data_date=signal_day,
             params=params,
-            allow_new=signal_day == today == completed_asof,
+            allow_new=after_close,
+            screening=screening or None,
             data_context=data_context,
         )
-        if picks_path:
+        if after_close and picks_path:
             with open(picks_path, encoding="utf-8") as f:
                 all_picks = json.load(f)["picks"]
             log(
-                f"已冻结当日首轮信号 {len(all_picks)} 条（信号日 {signal_day}，次日开盘尚待日线确认）"
+                f"读取当日已冻结的首轮信号 {len(all_picks)} 条（信号日 {signal_day}，次日开盘尚待日线确认）"
             )
         else:
             all_picks = []
@@ -1257,20 +1301,38 @@ def run(args):
     # 3.5) 诊断：因子共线 + 截面因子预测力（借鉴 R&D-Agent(Q) 验证单元）
     coll, ic, rolling = None, None, None
     diag_frames = [df for df in today_picks.values() if df is not None and not df.empty]
-    if run_short and diag_frames:
+    if screening:
+        iter_info["screening"] = screening
+        try:
+            screening["cohorts"] = evaluate_cohorts(Path(ROOT) / "state", params, signal_day)
+        except Exception as exc:
+            screening["cohorts_error"] = str(exc)
+            log(f"  入选记录核对失败 {exc}")
+        screening["panel"] = {}
+        for market, info in screening["markets"].items():
+            subset = {k: t for k, t in validation.items() if k[0] == market}
+            if not subset:
+                continue
+            try:
+                screening["panel"].update(evaluate_panel(subset, params))
+            except Exception as exc:
+                info["panel_error"] = str(exc)
+                log(f"  {market} 历史面板评估失败 {exc}")
+    elif run_short and diag_frames:
         coll = factor_collinearity(pd.concat(diag_frames, ignore_index=True))
         ic = factor_ic(pd.concat(diag_frames, ignore_index=True))
         if coll:
             log(f"  因子共线诊断: 最大|r|={coll['max_abs']:.2f}, 冗余对={len(coll['flagged'])}")
         if ic:
-            log(f"  截面因子预测力: IC={ic['ic']:+.2f}, RankIC={ic['rank_ic']:+.2f}")
+            log(f"  当日评分与历史收益相关: r={ic['ic']:+.2f}, RankIC={ic['rank_ic']:+.2f}")
 
     # 3.6) 滚动因子评估：IC/ICIR/Rank IC/Rank ICIR（复用 K 线缓存，不额外请求）
-    if run_short and kline_cache:
+    other_bars = {k: v for k, v in kline_cache.items() if k[0] not in SUPPORTED_MARKETS}
+    if run_short and other_bars and not screening:
         try:
-            log(f"滚动因子评估（{len(kline_cache)} 只标的缓存）…")
+            log(f"滚动因子评估（{len(other_bars)} 只标的缓存）…")
             rolling = rolling_factor_ic(
-                kline_cache, params, horizon=params["backtest"].get("hold_days", 5)
+                other_bars, params, horizon=params["backtest"].get("hold_days", 5)
             )
             if rolling:
                 sc = rolling["factors"].get("score", {}).get("ic") or {}
@@ -1299,7 +1361,7 @@ def run(args):
             max_new = int(exit_cfg.get("max_new_positions_per_market", 5))
 
             # 首次运行：从最近一份历史推荐回填，让账本与离场模型立刻可用
-            if not book.get("positions"):
+            if after_close and not book.get("positions"):
                 pf = portfolio.latest_picks_file(before=signal_day)
                 if pf:
                     st = portfolio.backfill_from_picks(
@@ -1359,7 +1421,11 @@ def run(args):
                 ):
                     continue
                 picks_by_market.setdefault(pick["market"], []).append(pick)
-            added = portfolio.add_positions(book, picks_by_market, params, signal_day, max_new)
+            added = (
+                portfolio.add_positions(book, picks_by_market, params, signal_day, max_new)
+                if after_close and picks_by_market
+                else []
+            )
             log(f"  新登记待入场信号 {len(added)} 只（每市场上限 {max_new}；v2首期仅A股/ETF）")
 
             # 离场模型：用历史面板标定状态表 + 样本外验证（≈155s，输入未变则命中缓存）
@@ -1421,65 +1487,27 @@ def run(args):
             watches = [a for a in advice if a["advice"] == "WATCH"]
             log(f"  卖出建议: 卖出 {len(sells)} / 观察 {len(watches)} / 持仓 {len(advice)}")
 
-            # 离场规则体检：止损 / 止盈 / 持有期的历史表现对比（≈60s，复用同一信号遍历）
-            scan = cached_phase(
-                "param_scan",
-                lambda: parameter_scan(kline_cache, params),
-                kline_sig,
-                params,
-                {},
-                no_cache=args.no_cache,
-            )
-            if scan:
-                b = scan["baseline"]
-                log(
-                    f"  离场规则体检: 信号 {scan['n_signals']} 笔, 当前配置 "
-                    f"均收益 {b['avg'] * 100:+.3f}% / Sharpe {b.get('sharpe')}"
-                )
-
             portfolio.save_book(book)
         except Exception as e:
             log(f"  离场模型失败(不影响主流程): {e}")
             traceback.print_exc()
 
-    # 3.8) 短线模型选型：固定日期训练、验证及测试（研究观察）
+    # 3.8) 选股证据严格限定为各市场预算内可用日线。持仓模型单独使用完整缓存。
     short_sel = None
-    if run_short and kline_cache and (cfg.get("model_select", {}) or {}).get("enabled", True):
-        try:
-            log("短线模型选型（日期分组与固定测试）…")
-            short_sel = cached_phase(
-                "select_short",
-                lambda: msel.select_short(cfg, params, kline_cache),
-                kline_sig,
-                params,
-                {
-                    "grid": (cfg.get("model_select") or {}).get("shorts"),
-                    "temporal_validation": cfg.get("temporal_validation"),
-                },
-                no_cache=args.no_cache,
-            )
-            if short_sel:
-                r = short_sel.get("recommend") or {}
-                log(
-                    f"  信号 {short_sel['n_signals']} 笔，样本内增益 "
-                    f"{short_sel['gain_in_sample'] * 100:+.3f}pct → 样本外 "
-                    f"{short_sel['gain_out_sample'] * 100:+.3f}pct"
-                    + (
-                        f"（衰减 {short_sel['decay'] * 100:.0f}%）"
-                        if short_sel.get("decay") is not None
-                        else ""
-                    )
-                )
-                log(
-                    f"  建议参数: 持有 {r.get('hold_days')} 日 / 止损 {r.get('stop_loss')} "
-                    f"/ 止盈 {r.get('take_profit')}"
-                )
-                log(f"  结论: {short_sel['verdict']}")
+    by_market = {}
+    if run_short:
+        groups = {m: {k: t for k, t in validation.items() if k[0] == m} for m in pools}
+        if not screening:
+            groups = {None: other_bars}
+        for market, subset in groups.items():
+            if not subset:
+                continue
+            result = _screen_diagnostics(subset, market, cfg, params, args.no_cache)
+            if market is None:
+                scan, short_sel = result.get("scan"), result.get("selection")
             else:
-                log("  缺少固定日期边界或样本不足，跳过")
-        except Exception as e:
-            log(f"  短线选型失败: {e}")
-            traceback.print_exc()
+                screening["markets"][market].update(result)
+                by_market[market] = {"status": result["selection_status"]}
 
     # 3.9) 长期价值轨
     long_bundle = {"enabled": False, "note": "mode=short，未运行"}
@@ -1496,7 +1524,9 @@ def run(args):
     # 3.95) 模型选型落盘
     try:
         sel_path = msel.save_result(
-            short_sel, (long_bundle or {}).get("selection", {}).get("long"), today
+            {"by_market": by_market} if screening else short_sel,
+            (long_bundle or {}).get("selection", {}).get("long"),
+            today,
         )
         log(f"模型选型结论已写入 {sel_path}")
     except Exception as e:

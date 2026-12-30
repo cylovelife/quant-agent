@@ -36,7 +36,7 @@ def replay_paper_order(
     return match_order(order, instrument, quote, account, policy)
 
 
-def backtest_symbol(k: pd.DataFrame, params: dict) -> dict:
+def backtest_symbol(k: pd.DataFrame, params: dict, *, at_score: float | None = None) -> dict:
     """对单只标的的历史K线回测低吸策略，返回统计指标。"""
     bt = params["backtest"]
     w = params["weights"]
@@ -48,6 +48,7 @@ def backtest_symbol(k: pd.DataFrame, params: dict) -> dict:
     prev_hist = k["macd_hist"].shift(1)
 
     trades = []
+    at_score_count = 0
     i = 70  # 跳过指标预热期
     n = len(k)
     while i < n - 1:
@@ -59,6 +60,8 @@ def backtest_symbol(k: pd.DataFrame, params: dict) -> dict:
                 i += 1
                 continue
             trades.append({**trade, "days": trade["days_held"]})
+            if at_score is not None and s >= at_score:
+                at_score_count += 1
             exit_i = i + trade["days_held"]
             i = exit_i + 1  # 一笔交易结束后才寻找下一个信号
         else:
@@ -86,6 +89,7 @@ def backtest_symbol(k: pd.DataFrame, params: dict) -> dict:
         calmar = round(arr / abs(max_dd), 3) if max_dd < -1e-9 else None
     return {
         "signals": len(trades),
+        **({"at_score": at_score_count} if at_score is not None else {}),
         "win_rate": float(wins.mean()),
         "avg_ret": mean,
         "best_ret": float(rets.max()),
@@ -118,11 +122,12 @@ def backtest_candidates(
             k = kline_fn(r["code"], r["market"], r.get("mkt_id"))
             if k is None or len(k) < 100:
                 continue
-            stat = backtest_symbol(k, params)
+            stat = backtest_symbol(k, params, at_score=float(r["score"]))
             row = r.to_dict()
             row.update(
                 {
                     "bt_signals": stat.get("signals", 0),
+                    "bt_at_score": stat.get("at_score", 0),
                     "bt_win_rate": round(stat["win_rate"], 3) if stat.get("signals") else None,
                     "bt_avg_ret": round(stat["avg_ret"], 4) if stat.get("signals") else None,
                     "bt_total_ret": round(stat["total_ret"], 3) if stat.get("signals") else None,
@@ -139,7 +144,7 @@ def backtest_candidates(
 
 
 def factor_ic(scored: pd.DataFrame) -> dict | None:
-    """截面因子预测力（借鉴 R&D-Agent(Q) 统一评测：IC / Rank IC）。
+    """当前评分与历史回测均值的相关性。未使用前向收益。
 
     用当日候选的评分与回测场均收益做截面相关：
       - IC      = corr(score, bt_avg_ret)        （Pearson）
@@ -150,7 +155,7 @@ def factor_ic(scored: pd.DataFrame) -> dict | None:
     if not all(c in scored.columns for c in need):
         return None
     d = scored.dropna(subset=need)
-    if len(d) < 5:
+    if len(d) < 5 or d["score"].nunique() < 2 or d["bt_avg_ret"].nunique() < 2:
         return None
     ic = float(d["score"].corr(d["bt_avg_ret"]))
     rank_ic = float(d["score"].rank().corr(d["bt_avg_ret"].rank()))

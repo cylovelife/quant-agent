@@ -17,6 +17,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser()
     research_cli.add_arguments(ap)
     ap.add_argument(
+        "--replay-screening", metavar="REQUEST_JSON", help="离线复跑 A 股和 ETF 的选股及分市场评估"
+    )
+    ap.add_argument(
         "--research-loop", metavar="REQUEST_JSON", help="构造数据研究：验证、锁定、隔离测试"
     )
     ap.add_argument(
@@ -119,6 +122,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     options = {arg.split("=", 1)[0] for arg in argv}
+    if "--replay-screening" in options:
+        import json
+        from pathlib import Path
+
+        from quant_agent.application.investing.screening_comparison import compare
+
+        parser = argparse.ArgumentParser(description="本地归档选股对比")
+        parser.add_argument("--replay-screening", required=True)
+        request = Path(parser.parse_args(argv).replay_screening)
+        try:
+            spec = json.loads(request.read_text(encoding="utf-8"))
+            if (
+                not isinstance(spec, dict)
+                or set(spec) != {"source", "settled", "observed", "output"}
+                or not all(isinstance(v, str) and v for v in spec.values())
+            ):
+                raise ValueError("需要 source、settled、observed、output 四个非空字符串")
+            print(
+                compare(
+                    Path(spec["source"]),
+                    Path(spec["settled"]),
+                    spec["observed"],
+                    Path(spec["output"]),
+                )
+            )
+            return 0
+        except (OSError, KeyError, ValueError) as exc:
+            print(f"离线复跑失败 {exc}", file=sys.stderr)
+            return 1
     if "--research-loop" in options:
         from quant_agent.entrypoints.research_loop import main as loop_main
 

@@ -1,18 +1,18 @@
 # -*- coding: utf-8 -*-
-"""迭代模块：评估昨日推荐的实际表现，在线更新评分权重。
+"""信号结算和短线调权诊断。观察模式不消费样本或修改参数。
 
 机制：
 1. 信号与规则冻结到 state/picks_v2_YYYY-MM-DD.json，参考价不作成交价。
 2. 使用信号后的日线开盘入场，只结算已成熟的收盘标签，不使用最新报价回填。
 3. 收益记录幂等保存到 state/outcomes_v2.csv，旧口径单独保留。
-4. 当最近 N 笔样本 >= 20 时，按"各因子得分与实际收益的滚动相关性"微调权重：
-   w_i <- clip(w_i * (1 + lr * corr_i))，然后归一化，并保存版本历史。
+4. 满足样本、有效日期和幂等门槛后，只有调用者允许写入才执行旧版调权。
 """
 
 import glob
 import json
 import math
 import os
+import tempfile
 from datetime import date, datetime
 
 import numpy as np
@@ -41,14 +41,13 @@ KEY = {
 }
 
 
-def _read_outcomes(path: str) -> pd.DataFrame:
+def _read_outcomes(path: str, *, deduplicate: bool = True) -> pd.DataFrame:
     """读滚动结果文件，保证 code/date 按字符串读（避免 002026 被解析成 2026 丢前导零）。
 
-    额外的防重复守卫：历史上若有重复记账（早期版本会盲 append），按 (date, code)
-    去重保留最后一条，避免重复样本把 t 值抬到假显著。
+    旧版调权诊断按信号标识保留第一条。追加结算时保留原记录，让分市场评估能识别冲突。
     """
     df = pd.read_csv(path, dtype={"code": str, "date": str, "market": str})
-    if "date" in df.columns and "code" in df.columns:
+    if deduplicate and "date" in df.columns and "code" in df.columns:
         keys = [c for c in ("date", "market", "code", "label_id") if c in df.columns]
         df = df.drop_duplicates(subset=keys, keep="first").reset_index(drop=True)
     return df
@@ -66,7 +65,7 @@ def evaluate_previous(
         return {"skipped": "缺少日线，不能确定历史成交与标签终点"}
     files = sorted(glob.glob(os.path.join(STATE, "picks_v2_*.json")))
     oc = os.path.join(STATE, "outcomes_v2.csv")
-    old = _read_outcomes(oc) if os.path.exists(oc) else pd.DataFrame()
+    old = _read_outcomes(oc, deduplicate=False) if os.path.exists(oc) else pd.DataFrame()
     keys = ["date", "market", "code", "label_id"]
     seen = {tuple(str(row.get(key)) for key in keys) for row in old.to_dict("records")}
     results = []
@@ -213,8 +212,8 @@ def _design_effect(df: pd.DataFrame) -> tuple[float, int, float]:
     return float(max(1.0, 1.0 + (m - 1.0) * icc)), k, icc
 
 
-def _recent_complete_dates(df: pd.DataFrame, target_rows: int) -> pd.DataFrame:
-    """Take the most recent whole trading dates, including the boundary date."""
+def _recent_complete_dates(df: pd.DataFrame, target_rows: int, min_days: int = 0) -> pd.DataFrame:
+    """Include complete date groups until both targets are met or history runs out."""
     if target_rows <= 0:
         raise ValueError("target_rows must be positive")
     counts = df.groupby(df["date"].astype(str)).size().sort_index(ascending=False)
@@ -222,15 +221,20 @@ def _recent_complete_dates(df: pd.DataFrame, target_rows: int) -> pd.DataFrame:
     for day, count in counts.items():
         chosen.append(day)
         total += int(count)
-        if total >= target_rows:
+        if total >= target_rows and len(chosen) >= min_days:
             break
     return df[df["date"].astype(str).isin(chosen)].sort_values("date", kind="stable").copy()
 
 
 def update_weights(
-    params: dict, min_samples: int = 20, lr: float = 0.25, min_days: int = 20
+    params: dict,
+    min_samples: int = 20,
+    lr: float = 0.25,
+    min_days: int = 20,
+    *,
+    apply: bool = True,
 ) -> dict:
-    """贝叶斯式在线权重更新（借鉴 R&D-Agent(Q) 分析单元的探索-利用自适应思想）。
+    """旧版启发式在线调权。apply=False 只检查证据，不消费或应用反馈。
 
     关键改进：不再用固定学习率盲调，而是用相关性的统计显著性（t 值）调制学习率——
       - 相关性不显著（|t|<2）时大幅收敛学习率，避免小样本过拟合（保守/利用）；
@@ -244,29 +248,34 @@ def update_weights(
       ② **退化日剔除**：整天 ret 恒为 0 的交易日是缺失而非观测。
       ③ **DEFF 修正**：t 值用有效样本量 n/DEFF，而不是名义笔数。
     """
+    empty = {"updated": False, "samples": 0, "n_days": 0, "n_eff": 0, "nominal_samples": 0}
     oc = os.path.join(STATE, "outcomes_v2.csv")
     if not os.path.exists(oc):
-        return {"updated": False, "reason": "样本不足"}
+        return {**empty, "reason": "样本不足"}
     df = _read_outcomes(oc)
     spec = LabelSpec.from_params(params)
     if not {"label_version", "label_id"}.issubset(df.columns):
-        return {"updated": False, "reason": "收益标签缺少版本，不能混用旧口径"}
+        return {**empty, "reason": "收益标签缺少版本，不能混用旧口径"}
     df = df[(df["label_version"] == LABEL_VERSION) & (df["label_id"] == spec.label_id)]
     df = df.dropna(subset=["ret"])
     if df.empty:
-        return {"updated": False, "reason": "样本不足"}
+        return {**empty, "reason": "样本不足"}
     # 证据诊断先算出来：不论最终是否调权都要能回答「凭多少样本说话」。
     # 只在调权成功时才给出诊断，等于把「为什么不调」变成黑箱。
     full, qinfo = _drop_degenerate(df)
-    d_deff, d_days, d_icc = _design_effect(full)
+    nominal = len(df)
+    df = _recent_complete_dates(full, max(200, min_samples), min_days)
+    deff, n_days, icc = _design_effect(df)
     diag = {
-        "n_days": d_days,
-        "deff": round(d_deff, 2),
-        "icc": round(d_icc, 3),
-        "n_eff": int(round(max(3.0, len(full) / d_deff))),
-        "samples": len(full),
-        "nominal_samples": len(df),
+        "n_days": n_days,
+        "deff": round(deff, 2),
+        "icc": round(icc, 3),
+        "n_eff": round(len(df) / deff),
+        "samples": len(df),
+        "nominal_samples": nominal,
     }
+    if df.empty:
+        return {"updated": False, **diag, **qinfo, "reason": "样本不足"}
     # 幂等守卫：只在「有新样本」时调权。同一天重复运行 / 复跑不会二次调权，
     # 避免权重在没有新信息的情况下连续漂移（调权应对应新证据，而非新的一次执行）。
     max_date = str(df["date"].max())
@@ -279,7 +288,6 @@ def update_weights(
             **qinfo,
             "reason": f"无新样本（最新 {max_date} 已用于上次迭代），维持现权重",
         }
-    df = _recent_complete_dates(full, 200)
     if len(df) < min_samples:
         return {
             "updated": False,
@@ -288,7 +296,6 @@ def update_weights(
             **qinfo,
             "reason": f"样本不足({len(df)}/{min_samples})",
         }
-    deff, n_days, icc = _design_effect(df)
     if n_days < min_days:
         return {
             "updated": False,
@@ -296,6 +303,14 @@ def update_weights(
             **diag,
             **qinfo,
             "reason": f"有效交易日不足({n_days}/{min_days})，不足以支撑调权（维持现权重）",
+        }
+    if not apply:
+        return {
+            "updated": False,
+            "data_through": max_date,
+            **diag,
+            **qinfo,
+            "reason": "调权冻结，仅核验样本与日期，不消费反馈",
         }
     n_eff = max(3.0, len(df) / deff)
     corrs, tvals, sig = {}, {}, {}
@@ -317,7 +332,7 @@ def update_weights(
         r = corrs[key]
         t = abs(tvals[key])
         conf = math.tanh(t / 2.0)  # 置信度 0~1：|t| 越大越接近 1
-        eff_lr = lr * conf  # 贝叶斯式调制：不显著则保守
+        eff_lr = lr * conf  # 经验缩放，较小 t 值减少调整幅度
         if r < 0 and abs(tvals[key]) >= 2.0:
             w[key] = 0.05  # 显著负相关：因子有害，压到下限
         else:
@@ -368,6 +383,8 @@ def save_today_picks(
     params: dict | None = None,
     allow_new: bool = True,
     data_context: dict | None = None,
+    *,
+    screening: dict | None = None,
 ) -> str | None:
     """落盘当日推荐。
 
@@ -384,6 +401,23 @@ def save_today_picks(
         return path
     if not allow_new:
         return None
+    if screening is not None:
+        version = screening.get("version")
+        if not isinstance(version, str) or not version.strip() or version == "legacy":
+            raise ValueError("screening requires a distinct version")
+        threshold = float(params["score_threshold"])
+        picks = [
+            p
+            for p in picks
+            if p["market"] not in SUPPORTED_MARKETS
+            or (
+                isinstance(p.get("score"), (int, float))
+                and math.isfinite(p["score"])
+                and p["score"] >= threshold
+            )
+        ]
+        if not picks:
+            return None
     if data_context is not None:
         picks = [
             pick
@@ -413,7 +447,8 @@ def save_today_picks(
             }
         )
     os.makedirs(STATE, exist_ok=True)
-    with open(path + ".tmp", "w", encoding="utf-8") as f:
+    # Publish without replacing another run's first observation, even in a race.
+    with tempfile.NamedTemporaryFile("w", dir=STATE, encoding="utf-8") as f:
         json.dump(
             {
                 "date": today,
@@ -424,10 +459,15 @@ def save_today_picks(
                 "data_contract": data_context,
                 "market_summary": market_summary,
                 "picks": frozen,
+                **({"screening": screening} if screening is not None else {}),
             },
             f,
             ensure_ascii=False,
             indent=2,
         )
-    os.replace(path + ".tmp", path)
+        f.flush()
+        try:
+            os.link(f.name, path)
+        except FileExistsError:
+            pass  # A concurrent publisher won. The caller reloads the frozen file.
     return path

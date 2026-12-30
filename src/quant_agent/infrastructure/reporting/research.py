@@ -235,6 +235,108 @@ def build_research_summary(record: dict, max_per_market: int = 3) -> dict:
     return {"groups": groups, "max_per_market": max_per_market}
 
 
+def _percent(value: float | None) -> str:
+    return "—" if value is None else f"{value:+.3%}"
+
+
+def _points(value: float | None) -> str:
+    return "—" if value is None else f"{value * 100:+.3f} 个百分点"
+
+
+def _market_evaluation(record: dict, *, detailed: bool = False) -> list[str]:
+    markets = record["market_evaluation"]
+    lines = [
+        "## 固定观察池分市场验证",
+        "",
+        "本次按完整日线复核形态评分，未调权。仅统计通过数据检查的序列，收益窗口可重叠。",
+        "",
+    ]
+    if not markets or record["status"] == "data_blocked":
+        return lines + ["当前没有可评估的合格面板。", ""]
+    horizon = next(iter(markets.values()))["horizon"]
+    lines += [
+        f"| 市场 | 标的数 | {horizon} 日 Rank IC | 达标信号 | 同日前二减达标池 | 可比日数 |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+    labels = {"cn": "A股", "etf": "ETF"}
+    for market in sorted(record["universe"]):
+        summary = markets.get(market)
+        if summary is None:
+            lines.append(f"| {labels[market]} | 0 | — | 0 | — | 0 |")
+            continue
+        scores = (summary["rolling"] or {}).get("factors", {}).get("score", {})
+        rank = scores.get("rank_ic") or {}
+        lines.append(
+            f"| {labels[market]} | {summary['symbols']} | {_number(rank.get('mean'), 4)} | "
+            f"{summary['n']} | {_points(summary['top2_delta'])} | {summary['paired_days']} |"
+        )
+    lines += [
+        "",
+        "Rank IC 衡量全部可评估形态分与固定期收益的排序关系，不设止盈止损。"
+        "排序对照按原止盈止损规则，仅比较同市场至少 5 只达标的日期。"
+        "前二和达标池均等权，临界同分平分名额，毛收益差按日平均。样本不足显示为 —。",
+        "",
+    ]
+    if not detailed:
+        return lines
+    for market, summary in sorted(markets.items()):
+        lines += [
+            f"### {labels[market]} · 历史面板",
+            "",
+            f"信号日共 {summary['days']} 天，门槛 {summary['threshold']:g} 分。"
+            f"次日开盘入场，持有至多 {summary['horizon']} 根日线，"
+            "另留一根以比较止盈止损触发后下一开盘的退出价。预定到期仍按收盘退出。"
+            "从信号日到最后可比开盘之间，剔除含零成交量的窗口。",
+            "",
+            f"原规则场均 {_percent(summary['avg'])}，胜率 {_percent(summary['win'])}，"
+            f"买入当日退出 {summary['day1']} 笔。"
+            f"止盈止损改在下一开盘退出后场均 {_percent(summary['next_avg'])}，"
+            f"若每笔再扣 {summary['cost_bp']} 个基点，场均 {_percent(summary['cost_avg'])}。"
+            "这些前复权模拟未按实际订单和资金约束核算。",
+            "",
+        ]
+        if summary["paired_days"]:
+            lines += [
+                f"同日对照中，前二平均收益 {_percent(summary['top2_avg'])}，"
+                f"达标池平均收益 {_percent(summary['pool_avg'])}。"
+                f"延至下一开盘后，前二减达标池为 {_points(summary['top2_next_delta'])}。",
+                "",
+            ]
+        lines += [
+            "| 形态分区间 | 信号数 | 日期数 | 场均毛收益 | 触发后下一开盘退出的场均收益 |",
+            "|---|---:|---:|---:|---:|",
+        ]
+        for bucket in summary["buckets"]:
+            lower = f"{bucket['lower']:g}"
+            upper = bucket["upper"]
+            name = f"≥ {lower}" if upper is None else f"{lower} 至不足 {upper:g}"
+            lines.append(
+                f"| {name} | {bucket['n']} | {bucket['days']} | {_percent(bucket['avg'])} | "
+                f"{_percent(bucket['next_avg'])} |"
+            )
+        lines += [""]
+        rolling = summary["rolling"]
+        if not rolling:
+            lines += ["有效截面不足，未形成可评估的 IC 序列。", ""]
+            continue
+        lines += [
+            f"固定持有 {rolling['horizon']} 根，不设止盈止损，"
+            f"共 {rolling['n_obs']} 条观察，信号日从 {rolling['date_range'][0]} 至 {rolling['date_range'][1]}。",
+            "",
+            "| 因子 | 历史 IC | 历史 Rank IC | Rank ICIR | 有效截面数 |",
+            "|---|---:|---:|---:|---:|",
+        ]
+        for name, factor in sorted(rolling["factors"].items()):
+            rank = factor.get("rank_ic") or {}
+            ic = factor.get("ic") or {}
+            lines.append(
+                f"| {name} | {_number(ic.get('mean'), 4)} | {_number(rank.get('mean'), 4)} | "
+                f"{_number(rank.get('icir'), 3)} | {rank.get('n', '—')} |"
+            )
+        lines += [""]
+    return lines
+
+
 def render_report(record: dict) -> str:
     """Self-contained reading view: priorities, risks, pending checks and compact facts."""
     observations = record.get("observations", [])
@@ -293,7 +395,9 @@ def render_report(record: dict) -> str:
         lines.append("")
     lines.extend(render_tracking(record))
     metrics = record.get("metrics")
-    if metrics:
+    if "market_evaluation" in record:
+        lines.extend(_market_evaluation(record))
+    elif metrics:
         rank = metrics.get("factors", {}).get("score", {}).get("rank_ic") or {}
         lines += [
             f"现有综合评分的历史 Rank IC={_number(rank.get('mean'), 4)}、"
@@ -538,9 +642,12 @@ def render_details(record: dict) -> str:
                 lines.append(f"- {risk}")
             lines.append("")
         lines += ["研究结论：" + analysis["conclusion"], ""]
-    lines += ["## 历史因子体检", ""]
-    if metrics:
+    if "market_evaluation" in record:
+        lines.extend(_market_evaluation(record, detailed=True))
+    elif metrics:
         lines += [
+            "## 历史因子体检",
+            "",
             f"评估面板：{metrics['n_symbols']} 只、{metrics['n_obs']} 行、"
             f"{metrics['n_periods']} 个市场/日期截面；信号日期 "
             f"{metrics['date_range'][0]} 至 {metrics['date_range'][1]}，持有期 {metrics['horizon']} 根日线。",

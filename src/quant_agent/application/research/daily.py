@@ -22,6 +22,7 @@ from quant_agent.application.research.tracking import ensure_tracking_schema, tr
 from quant_agent.domain.market.quality import assess_bars, build_data_contract
 from quant_agent.domain.market.serialization import canonical_json, digest
 from quant_agent.domain.research.factors import rolling_factor_ic
+from quant_agent.domain.research.screening import evaluate_panel
 from quant_agent.infrastructure.persistence.local import LocalData, iso_date
 from quant_agent.infrastructure.persistence.snapshots import (
     Frames,
@@ -125,6 +126,13 @@ def research_daily(
         snapshot_id=snapshot.name, snapshot_path=str(snapshot), price_dataset_id=dataset_id
     )
     data_contract["universe_observation"] = {"kind": "caller_configured"}
+    # Historical observations retain the existing quality policy. The new
+    # market comparison also requires complete sessions and source evidence.
+    admitted = {
+        (m, c): frame
+        for (m, c), frame in valid.items()
+        if data_contract["series"][f"{m}:{c}"]["data_usable"]
+    }
     params_id = digest(canonical_json(params))
     code_id = code_signature()
     universe_id = digest(canonical_json({m: sorted(set(c)) for m, c in universe.items()}))
@@ -148,6 +156,7 @@ def research_daily(
                 runtime,
                 instrument_metadata,
                 sorted(f"{m}:{c}" for m, c in valid),
+                sorted(f"{m}:{c}" for m, c in admitted),
             ]
         )
     )
@@ -163,17 +172,28 @@ def research_daily(
             created_at TEXT NOT NULL, payload TEXT NOT NULL)""")
         ensure_tracking_schema(conn)
         conn.commit()
-        conn.execute("BEGIN IMMEDIATE")
-        existing = conn.execute(
-            "SELECT payload FROM research_runs WHERE run_id=?", (run_id,)
-        ).fetchone()
+        lookup = "SELECT payload FROM research_runs WHERE run_id=?"
+        existing = conn.execute(lookup, (run_id,)).fetchone()
+        if not existing:
+            # Keep scoring and forecasts outside the ledger write transaction.
+            # A concurrent run can finish meanwhile, so recheck the unique key.
+            market_evaluation = evaluate_panel(admitted, params)
+            if len(market_evaluation) == 1 and admitted.keys() == valid.keys():
+                metrics = next(iter(market_evaluation.values()))["rolling"]
+            else:
+                # Retain the original aggregate field for existing readers.
+                metrics = rolling_factor_ic(valid, params) if valid else None
+            observations = attach_forecasts(
+                build_observations(valid, params, instrument_metadata), valid, asof=asof
+            )
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(lookup, (run_id,)).fetchone()
         if existing:
             record = json.loads(existing[0])
             record["reused"] = True
             quality["regressed"] = record["quality"].get("regressed", [])
             status = record["status"]
         else:
-            metrics = rolling_factor_ic(valid, params) if valid else None
             status = (
                 ("observed" if metrics else "insufficient_evidence") if valid else "data_blocked"
             )
@@ -212,7 +232,7 @@ def research_daily(
                 else:
                     change = "evaluation_change"
             record = {
-                "format": 7,
+                "format": 8,
                 "run_id": run_id,
                 "dataset_id": dataset_id,
                 "snapshot_id": snapshot.name,
@@ -235,9 +255,8 @@ def research_daily(
                 "reused": False,
                 "quality": quality,
                 "metrics": metrics,
-                "observations": attach_forecasts(
-                    build_observations(valid, params, instrument_metadata), valid, asof=asof
-                ),
+                "market_evaluation": market_evaluation,
+                "observations": observations,
                 "snapshot_path": str(snapshot),
                 "report_path": str(report_path),
                 "details_path": str(details_path),
