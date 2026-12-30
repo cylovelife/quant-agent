@@ -211,6 +211,119 @@ def _points(value: float | None) -> str:
     return f"{value * 100:+.2f} 个百分点" if pd.notna(value) else "-"
 
 
+_FORWARD_ACTIONS = {
+    "registered": "已登记",
+    "reused": "复用当日登记",
+    "observation_only": "未满足收盘登记条件，仅观察",
+    "quick": "快速模式，暂停登记",
+    "no_data": "数据不足，暂停登记",
+    "error": "处理失败",
+    "status": "只读查看",
+}
+
+
+def _forward_status(state: dict, brief: bool) -> str:
+    action = state.get("action")
+    parts = [_FORWARD_ACTIONS.get(action, "登记状态未知")]
+    if state.get("errors"):
+        parts.append(f"{state['errors']} 项数据校验失败，未计入，结果有缺失")
+    if state.get("skipped_eval") and action != "status":
+        parts.append("本次跳过核验")
+    elif (
+        not brief
+        and action not in ("status", "error")
+        and state.get("new_mature") is not None
+        and (state["new_mature"] or state.get("groups"))
+    ):
+        parts.append(f"新增成熟 {state['new_mature']} 笔")
+    if not brief and state.get("excluded"):
+        parts.append(f"排除 {state['excluded']} 只")
+    if brief and state.get("groups"):
+        latest = state["groups"][0]
+        parts.append(f"最近规则完整日 {latest['complete_days']}/{latest['days']}")
+    elif action == "status" and not state.get("groups") and not state.get("errors"):
+        parts.append("暂无前瞻登记")
+    return "，".join(parts)
+
+
+def _forward_group(group: dict, number: int) -> str:
+    """一组冻结规则独立列示，登记计数与完整日回报分开。"""
+    lines = [
+        f"**规则 {number} · 门槛 {group['threshold']:g} 分**  {group['first']} 至 {group['last']}，"
+        f"完整登记日 {group['complete_days']}/{group['days']}。"
+        f"共 {group['n']} 笔，成熟 {group['mature']} 笔，未决 {group['pending']} 笔，"
+        f"缺失或修订 {group['blocked']} 笔。\n",
+        "| 组别 | 入选 | 达标未入选 | 未达标观察 |",
+        "|---|---|---|---|",
+        f"| 登记笔数 | {group['selected_n']} | {group['reserve_n']} | {group['watch_n']} |",
+    ]
+    if not group["complete_days"]:
+        return "\n".join([*lines, "", "暂无完整登记日，暂不比较收益。"])
+    lines.extend(
+        [
+            f"| 完整日平均收益 | {_pct(group['selected_avg'])} | {_pct(group['reserve_avg'])} | {_pct(group['watch_avg'])} |",
+            "",
+            "| 同日比较 | 配对日数 | 平均收益差 |",
+            "|---|---|---|",
+        ]
+    )
+    for name, days, metric in (
+        ("入选减全部未入选", "gap_days", "gap"),
+        ("全部达标减未达标观察", "gate_days", "gate_gap"),
+        ("达标前二减全部达标", "top2_days", "top2_gap"),
+    ):
+        lines.append(f"| {name} | {group[days]} 日 | {_points(group[metric])} |")
+    lines.append("")
+    if group["gap_days"]:
+        bounds = group["leave_one_out_min"], group["leave_one_out_max"]
+        if group["gap_days"] < 2:
+            span = "配对不足两日，无法逐日剔除"
+        elif None in bounds:
+            span = "逐日剔除范围不可用"
+        else:
+            span = f"每次剔除一日后的差值范围为 {_points(bounds[0])} 至 {_points(bounds[1])}"
+        lines.append(
+            f"入选相对全部未入选，较高 {group['better_days']} 日、较低 {group['worse_days']} 日、"
+            f"持平 {group['tied_days']} 日。{span}。"
+        )
+    else:
+        lines.append("入选与未入选暂无可配对的完整登记日。")
+    lines.append(
+        f"形态分与收益的平均 Rank IC 为 {_n(group['rank_ic'], 4, plus=True)}（{group['rank_days']} 日）。"
+        if group["rank_days"]
+        else "Rank IC 有效样本不足。"
+    )
+    return "\n".join(lines)
+
+
+def forward_md(forward: dict, *, brief: bool = False) -> str:
+    """仅展示前瞻登记及核验结果，不合并历史筛选样本或不同规则。"""
+    markets = forward.get("markets") or {}
+    states = [(MARKET_NAMES[m], markets[m]) for m in ("cn", "etf") if m in markets]
+    if brief:
+        text = "。".join(f"{name} {_forward_status(state, True)}" for name, state in states)
+        return "**短线前瞻验证**  " + (text or "暂无前瞻登记结果") + "。"
+    if not states:
+        return "暂无前瞻登记结果。\n"
+    observed = f"观察日 {forward['observed']}，" if forward.get("observed") else ""
+    lines = [
+        f"{observed}统计截至 {forward['asof']}。按市场和登记时的规则分别统计，最近的规则排在前面。"
+        "收益仅计全部跟踪标的均已成熟的非空登记日，日内等权再按日等权，未扣费。"
+        "持有期可能重叠，不能将每笔当作独立样本。结果仅供观察，不代表实盘收益，不作为策略晋级依据。",
+    ]
+    for name, state in states:
+        lines.extend([f"### {name}", _forward_status(state, False) + "。"])
+        for number, group in enumerate(state.get("groups") or [], 1):
+            lines.append(_forward_group(group, number))
+    if any(group["complete_days"] for _, state in states for group in state.get("groups") or []):
+        lines.append(
+            "差值仅比较同日都有记录的两组。达标组包含入选和达标未入选，"
+            f"前二比较要求达标超过两只，同分平分剩余名额。Rank IC 取日内至少 {MIN_OBS} 只的有效截面均值。"
+            "逐日剔除仅用于观察单日影响。"
+        )
+    return "\n\n".join(lines) + "\n"
+
+
 def _screening_note(screen: dict) -> str:
     status = "观察日与最近完整日线不同，仅观察。" if screen["intraday"] else ""
     return (
@@ -1834,6 +1947,8 @@ def brief_md(
         md.append("本次已更新因子权重，调整依据见完整版。")
     elif run_short and iter_info.get("n_days"):
         md.append(f"历史信号覆盖 {iter_info['n_days']} 个有效交易日，本次维持原权重。")
+    if run_short and iter_info.get("forward") is not None:
+        md.append(forward_md(iter_info["forward"], brief=True))
     md.append("## 数据说明")
     asof = (health.get("_data_contract") or {}).get("asof")
     if run_short and asof and not screen:
@@ -1992,6 +2107,8 @@ def generate_report(
                 md.append(model_selection_md(selection) if selection else "未提供分市场选型。\n")
         else:
             md.append(model_selection_md(model_selection))
+        if iter_info.get("forward") is not None:
+            md.extend([h2("短线前瞻验证"), forward_md(iter_info["forward"])])
     if run_long:
         md.append(h2("宏观环境"))
         md.append(macro_env_md((longterm or {}).get("macro")))

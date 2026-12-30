@@ -3,6 +3,8 @@
 @author cylovelife
 """
 
+from datetime import datetime, timezone
+
 from quant_agent.domain.market.quality import build_data_contract
 
 
@@ -17,7 +19,6 @@ def freeze_data_contract(
     freshness_asof: str | None = None,
 ) -> dict:
     """Persist a locally observed version and its admission decision; no network or live-book writes."""
-    from datetime import datetime, timezone
     from pathlib import Path
 
     from quant_agent.domain.market.serialization import canonical_json, digest

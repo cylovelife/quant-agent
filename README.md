@@ -94,6 +94,7 @@ python run.py --no-cache         # 忽略阶段缓存，强制全部重算（用
 python run.py --no-eval          # 跳过新增结算和旧调权门禁诊断，仍能展示已结算记录
 python run.py --replay-screening REQUEST_JSON  # 在新目录离线对比两套筛选规则
 python run.py --market cn,etf    # 短线轨只跑指定市场（cn/etf/hk/us/fund）
+python run.py --forward-status   # 只读查看短线前瞻进度，不联网或写文件
 python run.py --db-stats         # 落盘概览：各表行数 / 行情覆盖 / 数据源健康 / 资金流覆盖 / 指数序列窗口 / ML 结论
 python run.py --csc-probe        # 自检中信建投数据源连通性
 python run.py --akshare-probe    # 自检 akshare 数据源连通性与字段口径（不写库）
@@ -544,9 +545,12 @@ A 股和场内 ETF 各自排序、截取名额、回看与核对已登记信号�
 
 ---
 
-## 每日自动运行
+## 手动运行与前瞻验证
 
-能否自动运行取决于外部调度器。历史配置曾以交易日 17:30 为目标，当前是否执行应核对调度状态、当日日志与运行清单。生成报告、结算新增标签、改变权重是独立事件。清单中的 `settlement`、`iteration` 和 `screening` 分别记录反馈增量、调权冻结和两市场评估。
+交易日上海时间 16:00 后，在同一目录执行 `python run.py --mode short --market cn,etf`。正常的 `--mode all` 同样接入。手动执行即可，无需定时任务。
+各市场只保留当日首个有效观察，跟踪入选、达标未入选、未达标观察三组。下次执行会复核过往未决标的。重复运行不增加日期，漏跑不补造名单。盘中和 `--quick` 只展示已有进度，`--no-eval` 跳过核验但仍可登记收盘观察。
+
+`python run.py --forward-status` 只读查看当前积累的结果。精简版显示完整日进度，完整版按市场和规则分别展示覆盖、收益差、逐日剔除范围和 Rank IC。历史研究与前瞻样本分开，控制组不写入推荐收益表，不参与调权。数据路径、资格条件和指标定义见[短线前瞻验证](docs/research/forward_screening.md)。
 
 报告章节按 `--mode` 动态编排：
 

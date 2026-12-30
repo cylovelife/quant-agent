@@ -17,6 +17,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser()
     research_cli.add_arguments(ap)
     ap.add_argument(
+        "--forward-status",
+        action="store_true",
+        help="只读查看 A 股和场内 ETF 前瞻验证进度，不请求行情",
+    )
+    ap.add_argument(
         "--replay-screening", metavar="REQUEST_JSON", help="离线复跑 A 股和 ETF 的选股及分市场评估"
     )
     ap.add_argument(
@@ -64,7 +69,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--migrate-ledger-copy", metavar="REQUEST_JSON", help="将v1账本复制升级到全新v2文件"
     )
     ap.add_argument("--quick", action="store_true")
-    ap.add_argument("--no-eval", action="store_true")
+    ap.add_argument(
+        "--no-eval", action="store_true", help="跳过历史结算与前瞻核验，仍可登记本次收盘观察"
+    )
     ap.add_argument("--no-replay", action="store_true", help="跳过长期历史回放（省约 1 分钟）")
     ap.add_argument(
         "--no-cache",
@@ -122,6 +129,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     options = {arg.split("=", 1)[0] for arg in argv}
+    if "--forward-status" in options:
+        parser = argparse.ArgumentParser(description="查看手动运行积累的前瞻记录")
+        parser.add_argument("--forward-status", action="store_true", required=True)
+        parser.parse_args(argv)
+        from quant_agent.application.investing.forward import forward_status
+        from quant_agent.application.research.daily import completed_date
+        from quant_agent.infrastructure.reporting.investment import forward_md
+        from quant_agent.runtime.paths import WORKSPACE_ROOT
+
+        result = forward_status(WORKSPACE_ROOT / "state", completed_date())
+        print("## 短线前瞻验证\n")
+        print(forward_md(result))
+        return int(any(m["errors"] for m in result["markets"].values()))
     if "--replay-screening" in options:
         import json
         from pathlib import Path

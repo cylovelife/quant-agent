@@ -52,6 +52,7 @@ from quant_agent.application.investing.evaluation import (
     save_today_picks,
     update_weights,
 )  # noqa: E402
+from quant_agent.application.investing.forward import register_screens, review_screens
 from quant_agent.application.research.backtest import backtest_candidates, factor_ic  # noqa: E402
 from quant_agent.application.research.daily import completed_date  # noqa: E402
 from quant_agent.domain.market.indicators import factor_collinearity  # noqa: E402
@@ -350,7 +351,8 @@ def _save_manifest(
         "date": datetime.now().strftime("%Y-%m-%d"),
         "version": params.get("version"),
         "weights": params.get("weights"),
-        "iteration": {k: v for k, v in iter_info.items() if k != "screening"},
+        "iteration": {k: v for k, v in iter_info.items() if k not in ("screening", "forward")},
+        "forward": iter_info.get("forward"),
         "screening": iter_info.get("screening"),
         "settlement": {key: ev.get(key) for key in ("count", "pending", "unavailable", "skipped")},
         "factor_collinearity": {
@@ -1218,6 +1220,7 @@ def run(args):
 
     # 3) 保存今日推荐（含因子分数，供明日迭代评估）
     all_picks = []
+    forward = None
     data_context, existing_book = None, None
     if run_short:
         try:
@@ -1273,6 +1276,19 @@ def run(args):
                     Path(ROOT) / "state" / "screening" / (screening["record_id"] + ".json"),
                     screening,
                 )
+        if SUPPORTED_MARKETS.intersection(markets):
+            # Freeze before the current screen is enriched with retrospective metrics.
+            forward = register_screens(
+                Path(ROOT) / "state",
+                markets,
+                screening,
+                data_context,
+                params,
+                cfg,
+                observed=wall_day,
+                after_close=after_close,
+                quick=args.quick,
+            )
         all_picks = _signal_rows(today_picks)
         picks_path = save_today_picks(
             all_picks,
@@ -1568,6 +1584,45 @@ def run(args):
 
     for detail in rpt.data_health_md(data_health).splitlines():
         log(f"  数据完整性 {detail}")
+
+    # Follow up previously registered controls only after selection and portfolio work.
+    if forward:
+        budgets = {}
+
+        def fetch_control(code: str, market: str) -> pd.DataFrame | None:
+            if market not in budgets:
+                budgets[market] = fetcher.FetchBudget(
+                    FETCH_BUDGET_SEC, name=f"{market} 前瞻核验", log=log
+                )
+            budget = budgets[market]
+            if budget.guard():
+                return None
+            started = time.monotonic()
+            try:
+                return kline_fn(code, market)
+            finally:
+                budget.charge(time.monotonic() - started)
+
+        try:
+            review_screens(
+                Path(ROOT) / "state",
+                forward,
+                data_context,
+                kline_cache,
+                fetch=fetch_control,
+                skip_eval=args.no_eval,
+            )
+        except Exception as exc:
+            # A damaged local journal must be visible without losing today's report.
+            log(f"前瞻核验失败 ({type(exc).__name__})，本次不展示前瞻收益")
+            for item in forward["markets"].values():
+                item.update(action="error", groups=[], errors=item["errors"] + 1)
+        if budgets:
+            forward["fallbacks"] = fetcher.drain_fallbacks()
+            forward["missing_sources"] = drain_missing()
+        forward["fetch"] = {m: b.state() for m, b in budgets.items()}
+        iter_info["forward"] = forward
+        log(rpt.forward_md(forward, brief=True))
 
     # Research forecasts use the completed qfq cache only; no extra data request or order.
     if run_short:

@@ -18,6 +18,18 @@ from quant_agent.entrypoints.cli import parse_args
 def test_screened_workflow_never_updates_or_backdates(tmp_path, monkeypatch, completed, skip):
     w = workflow
     day = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+
+    class ManualClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(f"{day}T17:10:00+08:00").astimezone(tz)
+
+    monkeypatch.setattr(w, "datetime", ManualClock)
+    monkeypatch.setattr("quant_agent.application.data_contracts.datetime", ManualClock)
+    monkeypatch.setattr(
+        "quant_agent.application.investing.forward._now",
+        lambda: ManualClock.now(ZoneInfo("Asia/Shanghai")),
+    )
     dates = pd.date_range(end=day, periods=110)
     daily = pd.DataFrame(
         dict(date=dates, open=10.0, close=10.0, high=10.0, low=10.0, amount=1000.0, volume=100.0)
@@ -78,6 +90,13 @@ def test_screened_workflow_never_updates_or_backdates(tmp_path, monkeypatch, com
     assert calls == ([] if skip else [False])
     state = tmp_path / "state"
     manifest = json.loads(next(state.glob("run_manifest_*")).read_text())
+    progress = manifest["forward"]["markets"]["cn"]
+    assert progress["action"] == ("registered" if completed else "observation_only")
+    assert progress["skipped_eval"] is (skip or not completed)
+    if completed:
+        assert progress["groups"][0]["selected_n"] == 1 and progress["new_mature"] == 0
+    else:
+        assert not (state / "forward_screening").exists()
     assert manifest["iteration"]["weights_frozen"]
     assert manifest["iteration"]["settlement_enabled"] is not skip
     screen = manifest["screening"]
