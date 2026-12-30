@@ -2,13 +2,15 @@
 """每日报告生成：Markdown + HTML。"""
 
 import os
-from datetime import datetime
+from datetime import datetime, time
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 import quant_agent.domain.research.exit_model as exit_model
 import quant_agent.infrastructure.persistence.store as store
-from quant_agent.domain.trading.labels import LABEL_VERSION
+from quant_agent.domain.trading.labels import LABEL_VERSION, LabelSpec
+from quant_agent.infrastructure.reporting.report_html import render_html as render_html
 from quant_agent.runtime.paths import WORKSPACE_ROOT
 
 ROOT = str(WORKSPACE_ROOT)
@@ -16,10 +18,7 @@ REPORT_DIR = os.path.join(ROOT, "reports")
 
 MARKET_NAMES = {"cn": "A股", "etf": "场内ETF", "hk": "港股", "us": "美股", "fund": "场外基金"}
 
-DISCLAIMER = (
-    "> ⚠️ **免责声明**：本报告由量化模型自动生成，仅供研究使用，不构成投资建议；"
-    "历史回测不代表未来表现，请严格控制仓位并独立决策。\n"
-)
+DISCLAIMER = "**免责声明** 本报告仅供研究，不构成投资建议。历史表现不代表未来收益。\n"
 
 FACTOR_COLS = ["f_boll", "f_rsi", "f_volume", "f_trend", "f_macd", "f_drawdown"]
 
@@ -75,7 +74,7 @@ def picks_table(df, has_bt: bool) -> str:
             elif c == "pct":
                 vals.append(f"{v:+.2f}%")
             elif isinstance(v, float):
-                vals.append(f"{v:.3g}")
+                vals.append(f"{v:.3g}" if pd.notna(v) else "—")
             else:
                 vals.append(str(v))
         lines.append("| " + " | ".join(vals) + " |")
@@ -1133,10 +1132,7 @@ def _ml_verdict_line() -> str:
     except Exception:
         return ""
     if not rows:
-        return (
-            "\n- 走前 ML 验证：本日未运行（`python run.py --ml-eval`）。"
-            "ML 层只做样本外验证，不参与生产评分。"
-        )
+        return "\n- 走前 ML 验证：暂无验证记录。ML 层只做样本外验证，不参与生产评分。"
     latest = rows[0]["run_date"]
     day = [r for r in rows if r["run_date"] == latest and r["model"] != "rule"]
     if not day:
@@ -1231,96 +1227,127 @@ def model_selection_md(sl: "dict | None") -> str:
     return "\n".join(lines) + "\n"
 
 
-def data_health_md(health: "dict | None") -> str:
-    """数据完整性披露（放在报告最前面）。
+def _gaps(health: dict) -> dict:
+    return {
+        market: state
+        for market, state in health.items()
+        if market in MARKET_NAMES
+        and isinstance(state, dict)
+        and (state.get("tripped") or state.get("missing"))
+    }
 
-    为什么必须显式写进报告，而不是只写日志：行情抓取超预算时该市场的标的会被跳过，
-    但报告仍会照常生成——曾出现 **cn / etf 两个市场被完全掐掉（评分通过 0 只）、
-    而报告看不出任何异常** 的情况。缺数据而不自知，比跑得慢危险得多：
-    用户会以为「A股今天没有符合条件的标的」，而不是「今天没取到 A 股数据」。
 
-    除了「缺口」，这里也披露「降级取数」（`_fallbacks`）：财务改用备用源时
-    公告日会退化成法定披露截止日，收益率口径没变但**时点口径变了**，
-    不写出来就没人知道这批数字的来历与主源不同。
-
-    还有一类必须分开写：**新数据源本轮没取到**（`_missing_sources`，资金流 /
-    龙虎榜 / 两融 / 解禁 / 退市清单）。它和上面两类的影响面不同——行情缺口会直接
-    影响今天的结论，而这些新表是逐日累积的**因子原料**：少一天不影响今天的操作清单，
-    但会让将来的因子检验样本缺一块。混在一起说，要么把「今天照样能操作」说成
-    「今天的数据不可信」，要么把「样本永久缺一块」淹没在行情缺口里。
-    """
+def data_health_md(health: dict | None) -> str:
+    """日志中的技术诊断。完整逐标的原始记录仍由 run_manifest 保留。"""
     if not health:
         return ""
-    tripped = {k: v for k, v in health.items() if isinstance(v, dict) and v.get("tripped")}
-    partial = {
-        k: v
-        for k, v in health.items()
-        if isinstance(v, dict) and not v.get("tripped") and (v.get("missing") or 0) >= 3
-    }
-    fallbacks = health.get("_fallbacks") or []
-    missing_src = health.get("_missing_sources") or []
+    lines = []
     contract = health.get("_data_contract") or {}
-    if not tripped and not partial and not fallbacks and not missing_src and not contract:
-        return ""
-    lines = ["> ⚠️ **本轮数据完整性提示**（缺口会直接影响结论，请先看这里）\n>"]
     if contract:
+        lines.append(
+            f"记录 {contract.get('record_id', '未生成')}，快照 {contract.get('snapshot_id', '未生成')}，"
+            "完整历史时点覆盖未知。"
+        )
+        issues = [
+            f"{key}（{', '.join(check['issues'])}）"
+            for key, check in contract.get("series", {}).items()
+            if check.get("issues")
+        ]
+        if issues:
+            lines.append(f"数据检查异常 {len(issues)} 条，示例 " + "、".join(issues[:5]))
+    for market, state in _gaps(health).items():
+        lines.append(
+            f"- **{MARKET_NAMES[market]}** 抓取 {state.get('spent')}s/{state.get('budget')}s"
+            f"{'（超预算）' if state.get('tripped') else ''}，未取到 {state.get('missing', 0)} 只"
+        )
+    fallback = health.get("_fallbacks") or []
+    if fallback:
+        codes = "、".join(f"{r.get('market')}/{r.get('code')}" for r in fallback[:10])
+        lines.append(f"- **降级取数 {len(fallback)} 笔**，涉及 {codes}，原因见运行快照。")
+    missing = health.get("_missing_sources") or []
+    if missing:
+        sources = "、".join(sorted({r.get("source") or "未知" for r in missing}))
+        lines.append(f"- **新数据源缺失** {sources}，不影响今日操作。")
+    return "\n".join(lines)
+
+
+def _coverage_md(health: dict) -> str:
+    """完整版末尾披露市场缺口及来源变化的实际影响，不粘贴异常文本。"""
+    lines = []
+    contract = health.get("_data_contract") or {}
+    if contract.get("error"):
+        lines.append("- 数据冻结失败，暂停新增信号和持仓价格结算。")
+    elif contract:
         checks = contract.get("series", {})
-        admitted = sum(bool(check.get("new_signal_allowed")) for check in checks.values())
+        admitted = sum(bool(c.get("new_signal_allowed")) for c in checks.values())
         lines.append(
-            f"> - **新信号数据准入**：{admitted}/{len(checks)} 只具备条件；"
-            f"记录 `{contract.get('record_id', '冻结失败')}`，快照 `{contract.get('snapshot_id', '无')}`。"
+            f"- 本次检查的 {len(checks)} 只标的中，{admitted} 只具备生成新信号的数据条件。"
+            "未加载行情的标的也计入检查总数。历史成分、停牌状态和发布时间尚未完整核验。"
         )
-        rejected = [(key, check) for key, check in checks.items() if check.get("issues")]
-        for key, check in rejected[:5]:
-            lines.append(f">   - {key}：{', '.join(check['issues'])}；暂停该标的新信号。")
-        if contract.get("error"):
-            lines.append(
-                f">   - 冻结失败：{contract['error']}；保留原持仓，暂停价格结算和新增登记。"
-            )
-        lines.append(
-            "> - 已冻结本次观察到的来源、抓取时间、价格版本及标的池；"
-            "完整历史时点数据尚不具备，历史成分、退市／停牌状态与准确发布时间覆盖未知。"
-            "行情异常时保留已有持仓，未核验价格不用于补造收益。"
-        )
-    for mkt, v in tripped.items():
-        miss = v.get("missing") or 0
-        lines.append(
-            f"> - **{MARKET_NAMES.get(mkt, mkt)}**：行情抓取累计 {v.get('spent')}s 已超预算 "
-            f"{v.get('budget')}s，剩余标的被跳过"
-            + (f"，实际未取到 **{miss} 只**。" if miss else "。")
-        )
-    for mkt, v in partial.items():
-        lines.append(f"> - **{MARKET_NAMES.get(mkt, mkt)}**：{v.get('missing')} 只标的未取到行情。")
+    for market, state in _gaps(health).items():
+        missing = state.get("missing") or 0
+        reason = "采集超时，" if state.get("tripped") else ""
+        impact = f"{missing} 只未取得行情" if missing else "采集提前结束"
+        lines.append(f"- **{MARKET_NAMES[market]}** {reason}{impact}。")
+    fallbacks = health.get("_fallbacks") or []
     if fallbacks:
-        lines.append(f"> - **降级取数 {len(fallbacks)} 笔**（数据可用，但来源口径与主源不同）：")
-        grouped = {}
-        for f in fallbacks:
-            grouped.setdefault(str(f.get("reason") or "未说明"), []).append(
-                f"{f.get('market', '?')}/{f.get('code', '?')}"
-            )
-        for reason, items in grouped.items():
-            shown = "、".join(items[:6]) + ("…" if len(items) > 6 else "")
-            lines.append(f">   - {reason} —— 共 {len(items)} 只（{shown}）")
-    if missing_src:
-        grouped = {}
-        for m in missing_src:
-            grouped.setdefault(str(m.get("reason") or "未说明"), []).append(
-                str(m.get("source") or "?")
-            )
-        lines.append(
-            f"> - **新数据源本轮未取到 {len(missing_src)} 条**"
-            f"（不影响今日操作，但会让将来的因子样品缺一块）："
-        )
-        for reason, items in grouped.items():
-            uniq = sorted(set(items))
-            shown = "、".join(uniq[:4]) + ("…" if len(uniq) > 4 else "")
-            lines.append(f">   - {reason} —— {shown}")
-    lines.append(">")
-    lines.append(
-        "> 要拿到完整数据：确认网络与数据源正常后重跑（必要时加 `--no-cache`），"
-        "或上调 `config.json` 的 `fetch_budget_sec` 用更长的等待换完整样本。"
-    )
-    return "\n".join(lines) + "\n\n"
+        groups = {}
+        for entry in fallbacks:
+            reason = entry.get("reason") or ""
+            if reason.startswith("前复权行情不可用"):
+                label = "前复权行情不可用，已排除"
+            elif reason.startswith("财务改由中信建投"):
+                label = "财务改用中信建投，公告日按法定披露截止日估计"
+            elif reason.startswith("财务源均不可用"):
+                label = "使用历史财务记录，可能过期"
+            elif reason.startswith("不复权K线"):
+                label = "估值使用历史不复权行情，可能过期"
+            else:
+                label = "来源有变化，需复核数据口径"
+            groups.setdefault(label, []).append(str(entry.get("code") or "未知"))
+        for label, codes in groups.items():
+            examples = "、".join(codes[:5]) + (" 等" if len(codes) > 5 else "")
+            lines.append(f"- 数据源降级 {len(codes)} 笔，{label}（{examples}）。")
+    if health.get("_missing_sources"):
+        lines.append("- 部分研究数据未采集，只影响后续因子检验，不影响本次筛选。")
+    return "\n".join(lines)
+
+
+def _data_note(health: dict) -> str:
+    """按观察时间说明取样时段，不能用重渲染时间或日线截止日推断盘前。"""
+    contract = health.get("_data_contract") or {}
+    if contract.get("error"):
+        return "数据冻结失败，暂停新增信号和持仓价格结算。"
+    notes = []
+    observations = (contract.get("universe_observation") or {}).get("markets", {})
+    times = []
+    for market in ("cn", "etf"):
+        stamp = observations.get(market, {}).get("observed_at")
+        if not isinstance(stamp, str):
+            continue
+        try:
+            observed = datetime.fromisoformat(stamp)
+        except ValueError:
+            continue
+        if observed.tzinfo:
+            times.append(observed.astimezone(ZoneInfo("Asia/Shanghai")).time())
+    if times and max(times) < time(9, 30):
+        notes.append("盘前采集，成交额尚未反映全天交易")
+    gaps = _gaps(health)
+    if gaps:
+        notes.append("、".join(MARKET_NAMES[m] for m in gaps) + "行情不全")
+    elif health.get("_fallbacks"):
+        notes.append("部分数据源发生变化")
+    checks = contract.get("series") or {}
+    if checks and not any(c.get("new_signal_allowed") for c in checks.values()):
+        notes.append("没有标的满足新信号的数据条件")
+    elif (
+        checks
+        and not notes
+        and any(set(c.get("issues") or []) - {"not_loaded"} for c in checks.values())
+    ):
+        notes.append("部分标的未通过数据检查")
+    return "。".join(notes) + "。" if notes else ""
 
 
 BRIEF_BUY_N = 5  # 精简版买入候选条数（分散 3~5 只的纪律上限）
@@ -1370,7 +1397,7 @@ def brief_action_rows(
     watch_n: int = BRIEF_WATCH_N,
     book: dict | None = None,
 ) -> list:
-    """把「买什么 / 卖什么 / 盯什么」压成一张动作表。
+    """生成精简版的短线候选与持仓复核行。
 
     排序：买入按评分降序；卖出按继续持有期望 E 升序（最该先走的排最前）；
     观察按 t 值升序（证据相对最硬的排前）。
@@ -1394,6 +1421,12 @@ def brief_action_rows(
         if (mkt, str(r.get("code"))) in skip:
             continue
         pct = r.get("pct")
+        basis = []
+        if pd.notna(r.get("rsi")):
+            basis.append(f"RSI {r['rsi']:.1f}")
+        if pd.notna(r.get("boll_pb")):
+            basis.append(f"布林 %B {r['boll_pb']:.2f}")
+        drawdown = r.get("bt_max_dd")
         rows.append(
             {
                 "act": "买入",
@@ -1403,9 +1436,8 @@ def brief_action_rows(
                 "score": _n(r.get("score"), 1),
                 "price": _n(r.get("price"), 2),
                 "chg": f"{pct:+.2f}%" if isinstance(pct, (int, float)) else "-",
-                # 买入行的执行要点对所有标的都相同（纪律行统一说明），
-                # 备注列只标「这是新开仓」，避免把同一句话重复 5 遍。
-                "note": "新开仓",
+                "basis": " · ".join(basis) or "—",
+                "risk": f"回测最大回撤 {_pct(drawdown)}" if pd.notna(drawdown) else "暂无回撤数据",
             }
         )
     # 卖出/观察只针对「已持有 ≥1 日」的仓位：今天刚买的不该当天就谈离场，
@@ -1449,230 +1481,244 @@ def brief_action_rows(
     return rows
 
 
-def brief_action_md(rows: "list | None") -> str:
-    if not rows:
-        return "（今日无可执行的买入/卖出动作）\n"
-    head = ["动作", "代码", "名称", "市场", "评分", "现价 / 累计", "今日 / 持有", "备注"]
-    lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
-    for r in rows:
-        lines.append(
-            "| "
-            + " | ".join(
-                [
-                    r["act"],
-                    r["code"],
-                    r["name"],
-                    str(r["market"]),
-                    r["score"],
-                    r["price"],
-                    r["chg"],
-                    r["note"],
-                ]
-            )
-            + " |"
-        )
-    return "\n".join(lines) + "\n"
-
-
 def brief_longterm_md(
     lt: "dict | None", n_stocks: int = BRIEF_LT_STOCKS, n_funds: int = BRIEF_LT_FUNDS
 ) -> str:
-    """长期轨精简版：只留「买什么 + 一句依据 + 超额收益状态」。"""
+    """长期候选和可用估值证据。"""
     if not lt or not lt.get("enabled"):
-        return "（本次未运行长期轨）\n"
-    lines = []
-    ms = lt.get("macro") or {}
-    if ms.get("score") is not None:
-        stance = ms.get("equity_stance")
-        lines.append(
-            f"- 宏观：**{ms['score']}** 分「{ms.get('label')}」"
-            + (f"，建议权益仓位 {stance[0] * 100:.0f}%~{stance[1] * 100:.0f}%" if stance else "")
-            + f"；风格偏向 {'、'.join(ms.get('style_bias') or ['—'])}。"
-        )
-    rows = ["| 类别 | 代码 | 名称 | 评分 | 一句话依据 |", "|---|---|---|---|---|"]
+        return "本次未取得长期分析结果。"
+    rows = ["| 标的 | 类别 | 评分 | 依据 |", "|---|---|---:|---|"]
     stocks = (lt.get("picks") or {}).get("stocks")
     if isinstance(stocks, pd.DataFrame) and not stocks.empty:
         for _, r in stocks.head(n_stocks).iterrows():
             bits = []
-            if r.get("pe_ttm") is not None:
+            if pd.notna(r.get("pe_ttm")):
                 bits.append(f"PE {_n(r.get('pe_ttm'), 1)}")
-            if r.get("pb_pct") is not None:
-                bits.append(f"PB分位 {_pct(r.get('pb_pct'), 0)}")
-            if r.get("div_yield") is not None:
-                bits.append(f"股息 {_n(r.get('div_yield'), 2, '%')}")
-            if r.get("bucket"):
+            if pd.notna(r.get("pb_pct")):
+                bits.append(f"PB 分位 {r['pb_pct']:.0%}")
+            if pd.notna(r.get("div_yield")):
+                bits.append(f"股息率 {_n(r.get('div_yield'), 2, '%')}")
+            if pd.notna(r.get("bucket")) and r.get("bucket"):
                 bits.append(str(r.get("bucket")))
             rows.append(
-                "| 股票 | "
-                + " | ".join(
-                    [
-                        str(r.get("code")),
-                        str(r.get("name")),
-                        _n(r.get("score"), 1),
-                        " · ".join(bits) or "-",
-                    ]
-                )
-                + " |"
+                f"| {r.get('name')}（{r.get('code')}） | 股票 | {_n(r.get('score'), 1)} | "
+                f"{' · '.join(bits) or '—'} |"
             )
     funds = (lt.get("picks") or {}).get("funds")
     if isinstance(funds, pd.DataFrame) and not funds.empty:
         for _, r in funds.head(n_funds).iterrows():
             bits = []
-            if r.get("ann_ret") is not None:
+            if pd.notna(r.get("ann_ret")):
                 bits.append(f"年化 {_n(r.get('ann_ret'), 1, '%')}")
-            if r.get("ann_vol") is not None:
+            if pd.notna(r.get("ann_vol")):
                 bits.append(f"波动 {_n(r.get('ann_vol'), 1, '%')}")
-            if r.get("sharpe") is not None:
+            if pd.notna(r.get("sharpe")):
                 bits.append(f"Sharpe {_n(r.get('sharpe'), 2)}")
             rows.append(
-                "| 基金 | "
-                + " | ".join(
-                    [
-                        str(r.get("code")),
-                        str(r.get("name")),
-                        _n(r.get("score"), 1),
-                        " · ".join(bits) or "-",
-                    ]
-                )
-                + " |"
+                f"| {r.get('name')}（{r.get('code')}） | 基金 | {_n(r.get('score'), 1)} | "
+                f"{' · '.join(bits) or '—'} |"
             )
-    if len(rows) > 2:
-        lines.append("\n" + "\n".join(rows))
-    # 长期只看超额：绝对收益里混着市场 beta，分不清选股与大盘
-    summ = (lt.get("track") or {}).get("summary") or {}
-    if summ:
-        parts = []
-        for n, d in sorted(summ.items(), key=lambda kv: int(kv[0])):
-            parts.append(
-                f"{n}日 超额 {_n(d.get('avg_excess'), 2, '%', plus=True)}"
-                f"（胜率 {_n(d.get('excess_win'), 0, '%')}，{d.get('n')} 只）"
-            )
+    return "\n".join(rows) if len(rows) > 2 else "暂无长期候选。"
+
+
+def _brief_holdings(book: dict | None, rows: list) -> str:
+    positions = (book or {}).get("positions") or []
+    active = [p for p in positions if p.get("status") in ("open", "pending")]
+    verified = [
+        p for p in active if p["status"] == "open" and p.get("verification_status") == "verified"
+    ]
+    pending = [p for p in active if p["status"] == "pending"]
+    unknown = [
+        p for p in active if p["status"] == "open" and p.get("verification_status") != "verified"
+    ]
+    lines = []
+    if verified:
+        returns = [p["ret"] for p in verified if pd.notna(p.get("ret"))]
+        summary = f"已核验持仓 **{len(verified)} 只**"
+        if returns:
+            summary += f"，平均浮动 **{_pct(sum(returns) / len(returns))}**"
+            if len(returns) != len(verified):
+                summary += f"（仅统计有收益记录的 {len(returns)} 只）"
+        lines.append(summary + "。")
+    if unknown:
+        revised = sum(p.get("verification_status") == "revised_history" for p in unknown)
+        legacy = sum(p.get("verification_status") == "legacy_unverified" for p in unknown)
+        reasons = [
+            f"{count} 条{reason}"
+            for count, reason in [
+                (revised, "历史行情有修订"),
+                (legacy, "沿用旧口径"),
+                (len(unknown) - revised - legacy, "缺少核验数据"),
+            ]
+            if count
+        ]
         lines.append(
-            f"- **超额价格变化**（减沪深300ETF，未核对分红和费用，非总回报）：{'；'.join(parts)}。"
+            f"**{len(unknown)} 条**持仓待核验（{'，'.join(reasons)}）。核验前不统计浮盈，不生成离场建议。"
         )
-    else:
-        tail = (
-            f"（已登记 {(lt.get('track') or {}).get('batches')} 批，自动结算里程碑）"
-            if (lt.get("track") or {}).get("batches")
-            else ""
+    if pending:
+        lines.append(f"另有 {len(pending)} 条信号等待确认入场。")
+    today = datetime.now().date().isoformat()
+    closed = [p for p in positions if p.get("status") == "closed" and p.get("exit_date") == today]
+    if closed:
+        lines.append(f"今日按规则平仓 {len(closed)} 只。")
+    if rows:
+        lines.extend(
+            ["", "| 动作 | 标的 | 市场 | 累计收益 | 持有期 | 依据 |", "|---|---|---|---|---|---|"]
         )
-        lines.append(f"- **超额价格变化**（减沪深300ETF）：尚无到期里程碑{tail}。")
-    rep = lt.get("replay") or {}
-    d120 = ((rep.get("milestones") or {}).get("120") or {}).get("factors", {}).get("score")
-    if d120 and d120.get("t") is not None:
-        lines.append(f"- 历史回放 120 日：评分 IC={d120['ic_mean']:+.4f}（t={d120['t']:+.2f}）。")
-    return "\n".join(lines) + "\n"
+        for r in rows:
+            lines.append(
+                f"| {r['act']} | {r['name']}（{r['code']}） | {r['market']} | {r['price']} | {r['chg']} | {r['note']} |"
+            )
+    if not lines:
+        return "持仓账本未启用。" if book is None else "暂无待跟踪持仓。"
+    return "\n".join(lines)
+
+
+def _brief_candidates(rows: list) -> str:
+    if not rows:
+        return "本次未列出新的短线候选。"
+    lines = [
+        "| 标的 | 市场 | 评分 | 价格 / 净值 | 日涨跌 | 观察依据 | 风险参考 |",
+        "|---|---|---:|---:|---:|---|---|",
+    ]
+    for r in rows:
+        lines.append(
+            f"| {r['name']}（{r['code']}） | {r['market']} | {r['score']} | {r['price']} | "
+            f"{r['chg']} | {r['basis']} | {r['risk']} |"
+        )
+    if any(
+        r["market"] in (MARKET_NAMES["us"], MARKET_NAMES["hk"], MARKET_NAMES["fund"]) for r in rows
+    ):
+        lines.append("\n海外标的和场外基金仅供观察，不计入短线模拟成交。")
+    return "\n".join(lines)
+
+
+def _brief_performance(ev: dict, scan: dict | None, lt: dict | None, run_short: bool) -> str:
+    rows = []
+    if run_short and ev.get("avg_ret") is not None:
+        rows.append(
+            f"| 短线 · 本次结算 | {ev['count']} | {_pct(ev['avg_ret'])} | {ev['win_rate']:.1%} | — |"
+        )
+    base = (scan or {}).get("baseline") or {}
+    if run_short and base:
+        rows.append(
+            f"| 短线 · 历史扫描 | {scan['n_signals']:,} | {_pct(base['avg'])} | {base['win']:.1%} | — |"
+        )
+    summary = ((lt or {}).get("track") or {}).get("summary") or {}
+    for n, d in sorted(summary.items(), key=lambda kv: int(kv[0])):
+        rows.append(
+            f"| 长期 · {n} 日 | {d['n']} | {_n(d.get('avg_ret'), 2, '%', True)} | "
+            f"{_n(d.get('win_rate'), 1, '%')} | {_n(d.get('avg_excess'), 2, '%', True)} |"
+        )
+    if not rows:
+        return "本次暂无可汇总的策略表现。"
+    notes = []
+    if run_short and ev.get("avg_ret") is not None:
+        notes.append(f"本次结算的最新信号来自 {ev['picks_date']}。")
+    if run_short and base:
+        notes.append("历史扫描允许信号重叠。")
+    if summary:
+        notes.append("长期超额以沪深300ETF为基准，未核对分红。")
+    return "\n".join(
+        [
+            "| 样本 | 记录数 | 平均涨跌 | 胜率 | 超额 |",
+            "|---|---:|---:|---:|---:|",
+            *rows,
+            "",
+            "".join(notes) + "均未扣费，不代表账户回报。",
+        ]
+    )
 
 
 def brief_md(
     today_picks: dict,
     ev: dict,
     iter_info: dict,
-    params: dict,
-    exit_advice_list: "list | None",
-    book: "dict | None",
-    param_scan: "dict | None",
-    longterm: "dict | None",
-    model_selection: "dict | None",
+    exit_advice_list: list | None,
+    book: dict | None,
+    param_scan: dict | None,
+    longterm: dict | None,
     run_short: bool,
     run_long: bool,
-    full_name: str = "",
-) -> list:
-    """精简版正文：一屏看完「今天要动手的每一件事」+ 两处结论。
+    full_name: str,
+    health: dict,
+    note: str,
+) -> list[str]:
+    """按读者的决策顺序组织内容，单轨运行只展示对应章节。"""
+    from quant_agent.infrastructure.reporting.forecasting import VALUE_WARNINGS
 
-    完整版回答「为什么」，精简版只回答「做什么」——证据、因子检验、行业排名、
-    指数估值一律留在完整版，避免每天为了 5 个动作读 400 行。
-    """
-    md = []
+    rows = brief_action_rows(today_picks, exit_advice_list, book=book) if run_short else []
+    candidates = [r for r in rows if r["act"] == "买入"]
+    actions = [r for r in rows if r["act"] != "买入"]
+    lt = (longterm or {}) if run_long else {}
+    picks = lt.get("picks") or {}
+    ms = lt.get("macro") or {}
+    lead = []
+    if ms.get("score") is not None:
+        lead.append(f"宏观环境 **{ms.get('label') or '未评级'}**（{ms['score']} 分）。")
     if run_short:
-        rows = brief_action_rows(today_picks, exit_advice_list, book=book)
-        md.append("\n## 今日操作清单\n")
-        md.append(brief_action_md(rows))
-        unknown = [
-            p
-            for p in (book or {}).get("positions", [])
-            if p.get("verification_status")
-            in ("legacy_unverified", "unavailable", "revised_history")
+        empty = [
+            MARKET_NAMES[m]
+            for m in ("cn", "etf")
+            if m in today_picks and (today_picks[m] is None or today_picks[m].empty)
         ]
-        if unknown:
-            md.append(
-                f"- {len(unknown)} 条持仓口径或行情待核验，保留原记录；风险复核明细见完整版账本。\n"
-            )
-        if not any(r["act"] == "买入" for r in rows):
-            md.append("- 今日无新增买入候选（高评分标的均已在持仓中），只执行下面的动作\n")
-        md.append(
-            "- 买入纪律：分散 3~5 只、单只仓位 ≤20%；次日开盘买入，"
-            "跌破买入价 5% 止损、+8% 止盈、持有 5 日到期（硬规则，离场模型不改）\n"
-            "- 卖出/观察只对**已有持仓**生效；不在清单里的持仓按硬规则照常持有\n"
+        if empty:
+            lead.append(f"{'、'.join(empty)}暂无短线候选。")
+        if candidates:
+            lead.append(f"短线观察 **{len(candidates)} 只**。")
+        elif not empty:
+            lead.append("暂无新增短线候选。")
+    stats = picks.get("stats") or {}
+    if stats.get("passed") is not None and stats.get("analyzed") is not None:
+        lead.append(f"长期筛选 {stats['analyzed']} 只，**{stats['passed']} 只**达标。")
+    md = ["## 今日核心结论", "".join(lead) or "本次暂无可用的市场判断。"]
+    if note:
+        md.append(f"> {note}")
+    if run_short:
+        md.extend(
+            [
+                "## 持仓跟踪",
+                _brief_holdings(book, actions),
+                "## 短线机会",
+                _brief_candidates(candidates),
+            ]
         )
-        if "avg_ret" in (ev or {}):
-            md.append(
-                f"- 本次成熟信号（最近信号日 {ev['picks_date']}，{ev['count']} 条）的未扣费模拟收益：平均 "
-                f"**{_pct(ev['avg_ret'])}**、胜率 **{ev['win_rate'] * 100:.1f}%**"
-                f"（最佳 {ev['best']['name']} {_pct(ev['best']['ret'])} / "
-                f"最差 {ev['worst']['name']} {_pct(ev['worst']['ret'])}）\n"
-            )
-        opens = [p for p in ((book or {}).get("positions") or []) if p.get("status") == "open"]
-        today = datetime.now().strftime("%Y-%m-%d")
-        done = [
-            p
-            for p in ((book or {}).get("positions") or [])
-            if p.get("status") == "closed" and p.get("exit_date") == today
-        ]
-        act = [
-            a
-            for a in (exit_advice_list or [])
-            if a.get("advice") in ("SELL", "WATCH") and (a.get("days_held") or 0) > 0
-        ]
-        n_sell = sum(1 for a in act if a.get("advice") == "SELL")
-        n_watch = sum(1 for a in act if a.get("advice") == "WATCH")
-        if opens:
-            rets = [p.get("ret") for p in opens if p.get("ret") is not None]
-            avg = sum(rets) / len(rets) if rets else 0.0
-            win = sum(1 for r in rets if r > 0)
-            md.append(
-                f"- 持仓 **{len(opens)}** 只，平均浮动 **{_pct(avg)}**（浮盈 {win}/{len(opens)}）；"
-                f"今日硬规则平仓 {len(done)} 只；明日需行动 {len(act)} 只"
-                f"（卖出 {n_sell} / 观察 {n_watch}）\n"
-            )
-        md.append("\n## 结论（两处）\n")
-        if not iter_info.get("updated"):
-            md.append(
-                f"- **权重未更新**：{iter_info.get('reason', '无')}"
-                f"（当前版本 `{params.get('version', 'base')}`）\n"
-            )
-        else:
-            md.append(
-                f"- **权重已更新**：基于最近 {iter_info.get('samples')} 笔样本，"
-                f"版本 `{params.get('version', 'base')}`\n"
-            )
-        if param_scan:
-            vs = [v.lstrip("- ").strip() for v in _scan_verdict_lines(param_scan)]
-            md.append("- **离场规则**：" + "；".join(vs) + "\n")
-        if model_selection and model_selection.get("verdict"):
-            md.append(f"- **参数选型**：{model_selection['verdict']}\n")
-    if run_long:
-        md.append("\n## 长期价值轨\n")
-        md.append(brief_longterm_md(longterm))
-        stocks = ((longterm or {}).get("picks") or {}).get("stocks")
-        if isinstance(stocks, pd.DataFrame) and not stocks.empty:
-            from quant_agent.infrastructure.reporting.forecasting import value_evidence_md
-
-            md.append(value_evidence_md(stocks.head(5).to_dict("records")))
-    if run_short:
-        from quant_agent.infrastructure.reporting.forecasting import forecast_table_md
-
-        observations = [
-            row
+        if any(
+            isinstance(f, dict)
             for frame in today_picks.values()
             if frame is not None
-            for row in frame.to_dict("records")
-        ]
-        forecast = forecast_table_md(observations)
-        if forecast:
-            md.extend(["\n## 短期收益与波动研究\n", forecast])
-    if full_name:
-        md.append(f"\n> 完整版（因子检验 / 离场规则体检 / 行业排名 / 指数估值）：`{full_name}`\n")
+            for f in frame.get("forecast", [])
+        ):
+            md.append("短期收益与波动研究见完整版。误差范围未经独立校准，仅供观察。")
+    if run_long:
+        md.extend(["## 长期价值", brief_longterm_md(lt)])
+        stocks = picks.get("stocks")
+        if isinstance(stocks, pd.DataFrame):
+            warnings = []
+            for row in stocks.head(BRIEF_LT_STOCKS).to_dict("records"):
+                evidence = row.get("value_evidence")
+                if not isinstance(evidence, dict) or evidence.get("status") == "reviewable":
+                    continue
+                reason = "、".join(
+                    VALUE_WARNINGS.get(w, "需复核") for w in evidence.get("warnings", [])
+                )
+                status = "数据不足" if evidence.get("status") == "insufficient_data" else "需复核"
+                warnings.append(
+                    f"{row.get('name') or row['code']}{status}"
+                    + (f"（{reason}）" if reason else "")
+                )
+            if warnings:
+                md.append("**长期价值证据与待复核项** " + "，".join(warnings) + "。")
+    md.extend(["## 策略表现", _brief_performance(ev, param_scan, lt, run_short)])
+    if run_short and iter_info.get("updated"):
+        md.append("本次已更新因子权重，调整依据见完整版。")
+    elif run_short and iter_info.get("n_days"):
+        md.append(f"历史信号覆盖 {iter_info['n_days']} 个有效交易日，本次维持原权重。")
+    md.append("## 数据说明")
+    asof = (health.get("_data_contract") or {}).get("asof")
+    if run_short and asof:
+        md.append(f"A股与场内ETF的日线信号和结算截至 **{asof}**。")
+    md.append(f"[查看完整版报告]({full_name})")
     return md
 
 
@@ -1700,8 +1746,7 @@ def generate_report(
 
     章节号动态生成：短线轨与长期轨的章节随 mode 增减，不出现空章节。
 
-    brief=True 时：`report_DATE.*` 只放「操作清单 + 结论」，完整证据另存为
-    `report_DATE.full.*`——每天只需 5 分钟执行的人不该被迫读 400 行。
+    brief=True 时由同一份输入生成阅读摘要和 .full 完整报告。
     """
     now = datetime.now()
     date_str = now.strftime("%Y-%m-%d")
@@ -1720,14 +1765,15 @@ def generate_report(
         ch[0] += 1
         return f"\n## {_cn(ch[0])}、{name}\n"
 
-    md = [f"# {title}\n", DISCLAIMER]
-    _dh = data_health_md(data_health)
-    if _dh:
-        md.append(_dh)
+    health = data_health or {}
+    md = [f"# {title}\n"]
+    note = _data_note(health)
+    if note:
+        md.append(f"> {note}\n")
     if run_short:
         md.append(h2("市场概览"))
         md.append(market_summary_md(summary))
-        md.append(h2("昨日推荐复盘与模型迭代"))
+        md.append(h2("历史信号复盘与模型迭代"))
         md.append(eval_md(ev))
         md.append("\n**模型自迭代状态**\n\n")
         md.append(iter_detail_md(iter_info, params))
@@ -1735,7 +1781,7 @@ def generate_report(
         md.append(factor_health_md(collinearity, factor_ic))
         md.append("\n**滚动因子预测力（回测口径，含 ICIR / Rank ICIR）**\n\n")
         md.append(rolling_ic_md(rolling))
-        md.append(h2("明日低买候选（按评分排序）"))
+        md.append(h2("短线观察名单（按评分排序）"))
         for mkt in ("cn", "etf", "hk", "us", "fund"):
             df = today_picks.get(mkt)
             if df is None:
@@ -1772,15 +1818,14 @@ def generate_report(
         md.append(h2("长期跟踪与前向验证"))
         md.append(longterm_track_md(longterm))
     md.append(h2("操作说明"))
-    # 这一章原本是十几条方法学说明，逐日重复、且 README 里已有一份完整版。
-    # 日报只留「今天要不要动手、按什么纪律动手」这一类可执行信息。
     if run_short:
+        spec = LabelSpec.from_params(params)
         md.append(
             "**短线低吸轨**\n\n"
-            "- 执行纪律：分散 3~5 只、单只仓位 ≤20%；跌破买入价 5% 严格执行止损。"
-            "离场模型只调整「观察/减仓/建议卖出」的档位，止损/止盈/到期是硬规则\n"
-            "- 口径：六因子加权评分 → 次日开盘买入 → 持有 5 日或触发 ±5%/−8%；"
-            "权重自适应要求新样本，无新样本不调权\n"
+            "- A股和场内ETF按信号日之后的首个交易日开盘价模拟入场，"
+            f"最多持有 {spec.hold_days} 个交易日，按收盘价判断是否离场。\n"
+            f"- 当前规则为止损 {_fmt_stop(spec.stop_loss)}、止盈 {_fmt_take(spec.take_profit)}。"
+            "历史信号沿用登记时的规则，海外标的和场外基金仅供观察。\n"
         )
     if run_long:
         md.append(
@@ -1793,11 +1838,12 @@ def generate_report(
     md.append(
         "\n**通用**\n\n"
         "- 参数调整一律要求**样本外支持**，不支持的写「维持现配置」；"
-        "ML 层只做走前验证，默认**不接入**评分\n"
-        "- 完整口径、数据来源与坑位记录见 README；运行快照 state/run_manifest_YYYY-MM-DD.json；"
-        "结构化数据 state/quant.db（`python run.py --db-stats`）\n"
+        "ML 层只做走前验证，默认**不接入**评分。\n"
     )
 
+    if coverage := _coverage_md(health):
+        md.extend([h2("数据完整性"), coverage])
+    md.extend(["", DISCLAIMER])
     body_full = "\n".join(md)
     md_path = os.path.join(REPORT_DIR, f"report_{date_str}.md")
     html_path = os.path.join(REPORT_DIR, f"report_{date_str}.html")
@@ -1812,23 +1858,23 @@ def generate_report(
         os.makedirs(os.path.dirname(full_html) or ".", exist_ok=True)
         with open(full_html, "w", encoding="utf-8") as f:
             f.write(render_html(f"{title} · 完整版", body_full))
-        body = "\n".join(
-            [f"# {title} · 精简版\n", DISCLAIMER]
-            + ([_dh] if _dh else [])
+        body = "\n\n".join(
+            [f"# {title} · 精简版"]
             + brief_md(
                 today_picks,
                 ev,
                 iter_info,
-                params,
                 exit_advice_list,
                 book,
                 param_scan,
                 longterm,
-                model_selection,
                 run_short,
                 run_long,
-                full_name=os.path.basename(full_html),
+                full_name=os.path.basename(full_md),
+                health=health,
+                note=note,
             )
+            + [DISCLAIMER]
         )
         os.makedirs(os.path.dirname(md_path) or ".", exist_ok=True)
         with open(md_path, "w", encoding="utf-8") as f:
@@ -1845,80 +1891,3 @@ def generate_report(
     with open(html_path, "w", encoding="utf-8") as f:
         f.write(render_html(title, body_full))
     return md_path, html_path
-
-
-ACTION_CLASS = {"买入": "buy", "卖出": "sell", "观察": "watch"}
-
-
-def render_html(title: str, md: str, brief: bool = False) -> str:
-    import re
-
-    lines = md.split("\n")
-    out, in_table = [], False
-
-    def _cell(c: str) -> str:
-        # 动作标签用色块标出：扫一眼就知道哪些行要动手。不用红绿——
-        # 红绿在国内语境里是涨跌，动作标签借用它会被读反。
-        if brief and c in ACTION_CLASS:
-            return f'<td><span class="tag {ACTION_CLASS[c]}">{c}</span></td>'
-        return f"<td>{c}</td>"
-
-    for ln in lines:
-        if ln.startswith("|"):
-            cells = [c.strip() for c in ln.strip("|").split("|")]
-            if set("".join(cells)) <= set("-: "):
-                continue
-            if not in_table:
-                out.append("<table>")
-                in_table = True
-                out.append("<tr>" + "".join(f"<th>{c}</th>" for c in cells) + "</tr>")
-            else:
-                out.append("<tr>" + "".join(_cell(c) for c in cells) + "</tr>")
-            continue
-        elif in_table:
-            out.append("</table>")
-            in_table = False
-        if ln.startswith("# "):
-            out.append(f"<h1>{ln[2:]}</h1>")
-        elif ln.startswith("### "):
-            out.append(f"<h3>{ln[4:]}</h3>")
-        elif ln.startswith("## "):
-            out.append(f"<h2>{ln[3:]}</h2>")
-        elif ln.startswith("> "):
-            out.append(f"<blockquote>{ln[2:]}</blockquote>")
-        elif ln.startswith("- "):
-            out.append(f"<li>{ln[2:]}</li>")
-        elif ln.strip():
-            out.append(f"<p>{ln}</p>")
-    if in_table:
-        out.append("</table>")
-    html_body = "\n".join(out)
-    html_body = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", html_body)
-    html_body = re.sub(r"`(.+?)`", r"<code>\1</code>", html_body)
-    return f"""<!DOCTYPE html>
-<html lang="zh"><head><meta charset="utf-8">
-<title>{title}</title>
-<style>
-  body {{ font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
-         max-width: 1080px; margin: 24px auto; padding: 0 20px; color: #1a1a2e;
-         background: #fafafa; line-height: 1.65; }}
-  h1 {{ border-bottom: 3px solid #c0392b; padding-bottom: 8px; }}
-  h2 {{ color: #c0392b; margin-top: 32px; border-left: 4px solid #c0392b; padding-left: 10px; }}
-  h3 {{ margin-top: 20px; }}
-  table {{ border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 13px;
-           background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.08); }}
-  th {{ background: #2c3e50; color: #fff; padding: 7px 9px; white-space: nowrap; }}
-  td {{ border-bottom: 1px solid #eee; padding: 6px 9px; text-align: center; }}
-  tr:hover td {{ background: #fdf3f2; }}
-  blockquote {{ background: #fff6f0; border-left: 4px solid #e67e22;
-                margin: 12px 0; padding: 10px 14px; font-size: 13px; color: #7a4a12; }}
-  li {{ margin: 4px 0; }}
-  code {{ background: #eee; padding: 1px 5px; border-radius: 3px; }}
-  .tag {{ display: inline-block; padding: 2px 10px; border-radius: 10px;
-          font-size: 12px; font-weight: 700; color: #fff; }}
-  .tag.buy {{ background: #2d6cdf; }}
-  .tag.sell {{ background: #c0392b; }}
-  .tag.watch {{ background: #e67e22; }}
-</style></head><body>
-{html_body}
-</body></html>"""

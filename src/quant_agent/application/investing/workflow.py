@@ -10,7 +10,7 @@
   python run.py --no-eval        # 跳过昨日推荐评估
   python run.py --no-replay      # 跳过长期历史回放（省约 1 分钟）
   python run.py --market cn      # 短线轨只跑指定市场（cn/etf/hk/us/fund）
-  python run.py --brief          # 报告只留操作清单与结论（完整版另存 .full.*）
+  python run.py --brief          # 生成精简日报（完整版另存 .full.*）
   python run.py --full           # 强制完整版报告，覆盖 config.json 的 report.brief
 
 两条轨的分工：
@@ -1520,12 +1520,6 @@ def run(args):
             len(kline_cache),
             f"未取到 {_st['missing']} 只" if _st["missing"] else "",
         )
-    for _mkt, _st in data_health.items():
-        if _st["tripped"] or _st["missing"]:
-            log(
-                f"  数据完整性 {_mkt}: 抓取 {_st['spent']}s/{_st['budget']}s"
-                f"{'（已超预算）' if _st['tripped'] else ''}，未取到 {_st['missing']} 只"
-            )
     if data_context is not None:
         data_health["_data_contract"] = data_context
 
@@ -1535,14 +1529,15 @@ def run(args):
     _fallbacks = fetcher.drain_fallbacks()
     if _fallbacks:
         data_health["_fallbacks"] = _fallbacks
-        log(f"  降级取数 {len(_fallbacks)} 笔（已在报告数据完整性段落披露）")
 
     # Phase 1 新数据源的缺失留痕：与上面的「降级取数」分开记，因为影响面不同——
     # 行情降级影响今天的结论，新表缺口只影响将来因子检验的样本完整性。
     _missing_src = drain_missing()
     if _missing_src:
         data_health["_missing_sources"] = _missing_src
-        log(f"  新数据源缺失 {len(_missing_src)} 条（已在报告数据完整性段落披露）")
+
+    for detail in rpt.data_health_md(data_health).splitlines():
+        log(f"  数据完整性 {detail}")
 
     # Research forecasts use the completed qfq cache only; no extra data request or order.
     if run_short:
@@ -1561,7 +1556,7 @@ def run(args):
             )
 
     # 4) 生成报告
-    # 精简版是默认：每天只有几分钟看盘的人要的是「做什么」，不是「为什么」。
+    # 精简版保留影响判断的提示，技术明细见日志和运行快照。
     # 完整版照旧生成（report_DATE.full.*），需要查证据时再翻。
     _cfg_brief = bool(((cfg or {}).get("report") or {}).get("brief", False))
     brief_report = True if args.brief else (False if args.full else _cfg_brief)

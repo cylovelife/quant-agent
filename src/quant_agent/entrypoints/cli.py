@@ -108,7 +108,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--brief",
         action="store_true",
         default=None,
-        help="报告只留操作清单与结论（完整版另存 report_DATE.full.*）",
+        help="生成精简日报（完整版另存 report_DATE.full.*）",
     )
     ap.add_argument(
         "--full", action="store_true", help="输出完整版报告，覆盖 config.json 的 report.brief"
