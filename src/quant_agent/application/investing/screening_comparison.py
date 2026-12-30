@@ -13,6 +13,7 @@ from quant_agent.application.investing.cohorts import evaluate_cohorts
 from quant_agent.application.investing.history_replay import legacy_candidates, replay_history
 from quant_agent.application.investing.replay import load_inputs, read_trace
 from quant_agent.application.investing.selection import run_screen, validation_bars
+from quant_agent.application.investing.stable_pool import fallback_summary
 from quant_agent.application.investing.workflow import market_summary
 from quant_agent.application.research.forecasting import attach_forecasts
 from quant_agent.domain.market.serialization import canonical_json, digest
@@ -109,7 +110,12 @@ def compare(source: Path, settled: Path, observed: str, output: Path) -> Path:
     portfolio = source / "state" / "positions.json"
     generate_report(
         picks,
-        {m: market_summary(p.board, m) for m, p in pools.items()},
+        {
+            m: fallback_summary(p)
+            if (p.stability or {}).get("mode") in ("paused", "primary_fallback")
+            else market_summary(p.board, m)
+            for m, p in pools.items()
+        },
         {},
         {
             "updated": False,

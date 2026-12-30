@@ -16,7 +16,8 @@ from quant_agent.domain.market.serialization import canonical_json, digest
 from quant_agent.domain.strategies.short_term import prefilter, score_candidates
 from quant_agent.domain.trading.labels import LabelSpec
 
-VERSION = "screen-v1"
+LEGACY_VERSION = "screen-v1"
+VERSION = "screen-v2"
 MIN_HISTORY = 100
 Bars = dict[tuple[str, str], pd.DataFrame | None]
 
@@ -28,6 +29,7 @@ class RatedPool:
     filtered: list[str]
     budgeted: list[str]
     rated: pd.DataFrame
+    stability: dict | None = None
 
 
 def rank_pool(
@@ -48,13 +50,28 @@ def rank_pool(
     )
 
 
+def stability_for(pool: RatedPool, contract: dict) -> dict:
+    mode = pool.stability or {}
+    if mode.get("mode") == "primary_fallback":
+        for code in pool.budgeted:
+            check = contract.get("series", {}).get(f"{pool.market}:{code}", {})
+            if not check.get("new_signal_allowed") or not check.get("data_usable"):
+                return {**mode, "mode": "paused", "reason": "incomplete_coverage"}
+    return mode
+
+
 def validation_bars(
     pools: dict[str, RatedPool], bars: Bars, contract: dict
 ) -> dict[tuple[str, str], pd.DataFrame]:
     """Freeze the denominator before score filtering. Holdings and reference-only rows stay out."""
     output = {}
     for market, pool in pools.items():
+        status = stability_for(pool, contract)
+        if status.get("mode") == "paused":
+            continue
         for code in pool.budgeted:
+            if code in status.get("excluded", {}):
+                continue
             frame = bars.get((market, code))
             check = contract.get("series", {}).get(f"{market}:{code}", {})
             if frame is not None and check.get("data_usable") and check.get("new_signal_allowed"):
@@ -94,8 +111,14 @@ def admission(
     threshold = float(params["score_threshold"])
     if not isfinite(threshold):
         raise ValueError("score threshold must be finite")
+    stability = stability_for(pool, contract)
+    if stability.get("mode") == "paused":
+        return dict.fromkeys(pool.board.code, "source_paused"), []
     decisions = {}
     for c in pool.board.code:
+        if c in stability.get("excluded", {}):
+            decisions[c] = stability["excluded"][c]
+            continue
         if c not in budgeted:
             decisions[c] = "outside_budget" if c in pre else "prefilter"
             continue
@@ -131,6 +154,7 @@ def select_market(
         c = row["code"]
         row.update(score=scores.get(c), decision=decisions[c])
     return picked, dict(
+        **({"stability": stability_for(pool, contract)} if pool.stability else {}),
         observed=len(pool.board),
         prefiltered=len(pool.filtered),
         budgeted=len(pool.budgeted),
@@ -160,7 +184,7 @@ def run_screen(
     picks = {}
     asof = contract["asof"]
     result = {
-        "version": VERSION,
+        "version": VERSION if any(p.stability for p in pools.values()) else LEGACY_VERSION,
         "min_history": MIN_HISTORY,
         "asof": asof,
         "observed": observed,

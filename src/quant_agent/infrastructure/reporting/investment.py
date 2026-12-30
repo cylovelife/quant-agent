@@ -3,6 +3,7 @@
 
 import os
 from datetime import date, datetime, time
+from math import isfinite
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -53,11 +54,13 @@ def _n(x, digits=2, suffix="", plus=False):
     return f"{v:{sign}.{digits}f}{suffix}"
 
 
-def picks_table(df, has_bt: bool, *, screened: bool = False) -> str:
+def picks_table(df, has_bt: bool, *, screened: bool = False, qfq: bool = False) -> str:
     if df is None or df.empty:
         return "（今日该类别无可入选标的）\n"
     cols = ["code", "name", "price", "pct", "amount", "score", "boll_pb", "rsi", "vr"]
     head = ["代码", "名称", "现价", "今日涨幅", "成交额(亿)", "评分", "布林%B", "RSI", "量比"]
+    if qfq:
+        head[2:4] = ["前复权收盘参考价", "复权涨跌"]
     if screened:
         head[5] = "形态分"
         cols += ["bt_signals", "bt_at_score", "bt_win_rate", "bt_avg_ret", "bt_max_dd"]
@@ -80,6 +83,8 @@ def picks_table(df, has_bt: bool, *, screened: bool = False) -> str:
                 vals.append(f"{v:.2f}" if v is not None else "-")
             elif c == "pct":
                 vals.append(f"{v:+.2f}%")
+            elif c == "price" and qfq:
+                vals.append(_n(v, 3))
             elif isinstance(v, float):
                 vals.append(f"{v:.3g}" if pd.notna(v) else "—")
             else:
@@ -95,10 +100,10 @@ def market_summary_md(summary: dict) -> str:
     ]
     for mkt, s in summary.items():
         # 港/美股腾讯行情成交额口径与人民币不同，不直接可比
-        amt = "-" if mkt in ("hk", "us") else f"{s['total_amount']:.0f}"
+        amt = "-" if mkt in ("hk", "us") else _n(s.get("total_amount"), 0)
         lines.append(
             f"| {MARKET_NAMES.get(mkt, mkt)} | {s['count']} | "
-            f"{_pct(s['up_ratio'], 1)} | {s['median_pct']:+.2f}% | "
+            f"{_pct(s['up_ratio'], 1)} | {_n(s['median_pct'], 2, '%', plus=True)} | "
             f"{amt} | {s.get('note', '-')} |"
         )
     return "\n".join(lines) + "\n"
@@ -324,12 +329,50 @@ def forward_md(forward: dict, *, brief: bool = False) -> str:
     return "\n\n".join(lines) + "\n"
 
 
+def _etf_screen_mode(screen: dict | None) -> str:
+    info = (screen or {}).get("markets", {}).get("etf", {})
+    return (info.get("stability") or {}).get("mode", "regular")
+
+
 def _screening_note(screen: dict) -> str:
     status = "观察日与最近完整日线不同，仅观察。" if screen["intraday"] else ""
-    return (
+    note = (
         f"A股与场内ETF观察日 **{screen['observed']}**，日线截至 **{screen['asof']}**。{status}"
         f"形态分衡量技术条件的匹配程度，门槛为 {screen['threshold']:g} 分，分数不代表预期收益。"
     )
+    mode = _etf_screen_mode(screen)
+    if mode == "primary_fallback":
+        note += (
+            "\n\n场内ETF 收盘主榜不可用，沿用当日盘中从东方财富榜单选出的取数名单。"
+            "前复权收盘参考价和复权涨跌取自日线，不代表实时报价。"
+        )
+    elif mode == "paused":
+        note += (
+            "\n\n场内ETF 缺少可核验的当日盘中主榜名单或完整日线，本次暂停选股和新增前瞻登记。"
+            "备用池不参与选股。"
+        )
+    return note
+
+
+def _screening_limits(info: dict) -> list[str]:
+    stability = info.get("stability") or {}
+    extra = stability.get("extra_codes") or []
+    lines = []
+    if extra:
+        lines.append(
+            f"- 常规取数上限为 {stability['base_budget']} 只，额外核对 {len(extra)} 只盘中标的。"
+        )
+    excluded = [r for r in info.get("trace", []) if r.get("decision") == "below_floor"]
+    if excluded:
+        lines.append(f"- {len(excluded)} 只标的跌幅超过筛选上限，仅观察，不参与入选排名。")
+        for row in excluded:
+            score = row.get("score")
+            value = (
+                f"形态分 {score:.1f}" if score is not None and isfinite(score) else "暂无有效评分"
+            )
+            change = _n(row.get("pct"), 2, "%", plus=True)
+            lines.append(f"- {row['name']}（{row['code']}）涨跌 {change}，{value}。")
+    return lines
 
 
 def _weight_note(iter_info: dict) -> str:
@@ -429,6 +472,7 @@ def _screening_md(screen: dict) -> str:
                 + (f"粗筛 {info['prefiltered']} 只，" if "prefiltered" in info else "")
                 + f"预算内 {info['budgeted']} 只，"
                 f"评分 {info['rated']} 只，达标 {info['admitted']} 只，入选 {info['selected']} 只。",
+                *_screening_limits(info),
             ]
         )
         if info.get("corr60") is not None:
@@ -1594,6 +1638,8 @@ def brief_action_rows(
     sell_n: int = BRIEF_SELL_N,
     watch_n: int = BRIEF_WATCH_N,
     book: dict | None = None,
+    *,
+    qfq_etf: bool = False,
 ) -> list:
     """生成精简版的短线候选与持仓复核行。
 
@@ -1627,7 +1673,7 @@ def brief_action_rows(
                 "name": str(r.get("name")),
                 "market": MARKET_NAMES.get(mkt, mkt),
                 "score": _n(r.get("score"), 1),
-                "price": _n(r.get("price"), 2),
+                "price": _n(r.get("price"), 3 if mkt == "etf" and qfq_etf else 2),
                 "chg": f"{pct:+.2f}%" if isinstance(pct, (int, float)) else "-",
                 "basis": " · ".join(basis) or "—",
                 "bt": (
@@ -1773,17 +1819,22 @@ def _brief_holdings(book: dict | None, rows: list, report_date: str | None = Non
     return "\n".join(lines)
 
 
-def _brief_candidates(rows: list, *, screened: bool = False) -> str:
+def _brief_candidates(rows: list, *, screened: bool = False, qfq_etf: bool = False) -> str:
     if not rows:
         return "本次未列出新的短线候选。"
     lines = []
     for market in dict.fromkeys(r["market"] for r in rows):
         evaluated = screened and market in (MARKET_NAMES["cn"], MARKET_NAMES["etf"])
         score, basis = ("形态分", "单标的历史回测") if evaluated else ("评分", "观察依据")
+        prices = (
+            "前复权收盘参考价 | 复权涨跌"
+            if qfq_etf and market == MARKET_NAMES["etf"]
+            else "价格 / 净值 | 日涨跌"
+        )
         lines.extend(
             [
                 f"### {market}\n",
-                f"| 标的 | {score} | 价格 / 净值 | 日涨跌 | {basis} | 风险参考 |",
+                f"| 标的 | {score} | {prices} | {basis} | 风险参考 |",
                 "|---|---:|---:|---:|---|---|",
             ]
         )
@@ -1870,13 +1921,18 @@ def brief_md(
     """按读者的决策顺序组织内容，单轨运行只展示对应章节。"""
     from quant_agent.infrastructure.reporting.forecasting import VALUE_WARNINGS
 
-    rows = brief_action_rows(today_picks, exit_advice_list, book=book) if run_short else []
+    screen = iter_info.get("screening") if run_short else None
+    qfq_etf = _etf_screen_mode(screen) == "primary_fallback"
+    rows = (
+        brief_action_rows(today_picks, exit_advice_list, book=book, qfq_etf=qfq_etf)
+        if run_short
+        else []
+    )
     candidates = [r for r in rows if r["act"] == "买入"]
     actions = [r for r in rows if r["act"] != "买入"]
     lt = (longterm or {}) if run_long else {}
     picks = lt.get("picks") or {}
     ms = lt.get("macro") or {}
-    screen = iter_info.get("screening") if run_short else None
     if screen:
         for row in actions:
             if row["act"] == "卖出":
@@ -1911,7 +1967,7 @@ def brief_md(
                 _brief_holdings(book, actions, report_date),
                 "## 短线机会",
                 *([_screening_note(screen)] if screen else []),
-                _brief_candidates(candidates, screened=bool(screen)),
+                _brief_candidates(candidates, screened=bool(screen), qfq_etf=qfq_etf),
             ]
         )
         if any(
@@ -2050,7 +2106,12 @@ def generate_report(
                 continue
             md.append(f"\n### {MARKET_NAMES.get(mkt, mkt)}\n\n")
             md.append(
-                picks_table(df, has_bt=True, screened=bool(screen and mkt in screen["markets"]))
+                picks_table(
+                    df,
+                    has_bt=True,
+                    screened=bool(screen and mkt in screen["markets"]),
+                    qfq=mkt == "etf" and _etf_screen_mode(screen) == "primary_fallback",
+                )
             )
         from quant_agent.infrastructure.reporting.forecasting import forecast_table_md
 

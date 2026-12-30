@@ -15,6 +15,7 @@ import os
 import re
 import time
 from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
@@ -182,8 +183,11 @@ def _cached_json(name, fetch_fn, max_age_min=240):
     """当日缓存，默认 4 小时内复用（列表数据一天更新几次足够）。"""
     p = _cache_path(name)
     if os.path.exists(p):
-        age = (time.time() - os.path.getmtime(p)) / 60
-        if age < max_age_min:
+        stamp = os.path.getmtime(p)
+        now = datetime.fromtimestamp(time.time(), ZoneInfo("Asia/Shanghai"))
+        cutoff = now.replace(hour=16, minute=0, second=0, microsecond=0).timestamp()
+        crossed = name in {"cn_rank", "spot_etf"} and stamp < cutoff <= now.timestamp()
+        if not crossed and 0 <= now.timestamp() - stamp < 60 * max_age_min:
             with open(p, encoding="utf-8") as f:
                 return json.load(f)
     data = fetch_fn()

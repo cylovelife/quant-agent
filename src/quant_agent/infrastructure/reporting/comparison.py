@@ -27,6 +27,10 @@ def comparison_md(result: dict) -> str:
         "| 市场 | 榜单 | 粗筛 | 预算内 | 评分观察 | 达标 | 原名单 | 新名单 | 新增 | 移出 |",
         "|---|---|---|---|---|---|---|---|---|---|",
     ]
+    if any(s.get("stability") for s in markets.values()):
+        lines[1] = (
+            "按归档时的候选范围比较准入和名额规则，旧规则不含额外复核或越界标的。ETF 使用盘中保留名单时，两列均以该名单为基础，不能据此还原未取日线的备用榜。"
+        )
     for m, s in markets.items():
         old = dict(result["legacy"][m])
         new = {r["code"]: r["score"] for r in result["current"][m]}

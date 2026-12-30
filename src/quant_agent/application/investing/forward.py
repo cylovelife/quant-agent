@@ -126,6 +126,12 @@ def _registration(
     observation = contract["universe_observation"]["markets"][market]
     source = observation.get("source")
     policy["board_source"] = source
+    stability = info.get("stability")
+    if stability:
+        if stability["mode"] == "paused":
+            return None
+        policy["pool_mode"] = stability["mode"]
+        policy["anchor_source"] = stability.get("anchor", {}).get("source")
     if source == "tencent_quote_list":
         policy["static_pool"] = digest(canonical_json(contract["universe"][market]))
     fingerprints = code_fingerprints()
@@ -137,6 +143,8 @@ def _registration(
         "domain/trading/labels.py",
         "domain/research/forward_labels.py",
         "application/investing/selection.py",
+        "application/investing/stable_pool.py",
+        "application/investing/screen_anchor.py",
         "application/research/backtest.py",
     )
     policy["methods"] = digest(

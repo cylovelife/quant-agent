@@ -44,12 +44,17 @@ def atomic_json(path: Path, value: dict) -> None:
 def _payload(frames: Frames) -> dict:
     series = []
     for (market, code, adjust), frame in sorted(frames.items()):
-        bars = frame.reindex(columns=BAR_FIELDS).copy()
+        bars = frame.copy()
         if not bars.empty:
             bars["date"] = pd.to_datetime(bars["date"]).dt.strftime("%Y-%m-%d")
             if bars.date.duplicated().any() or not bars.date.is_monotonic_increasing:
                 raise ValueError("snapshot input dates must be sorted and unique")
             bars = bars.reset_index(drop=True)
+        # Projecting first creates an empty src column that masks live/cached
+        # metadata, and drops any per-row fetched_at. Resolve both on the input.
+        provenance = capture_provenance(bars, market, code, adjust)
+        bars = bars.reindex(columns=BAR_FIELDS)
+        bars["src"] = [row["source"] for row in provenance["observations"]]
         # Preserve Python float round-trip precision: to_json's decimal rounding
         # could otherwise hide a historical revision from the content hash.
         records = [
@@ -69,7 +74,7 @@ def _payload(frames: Frames) -> dict:
                 "code": code,
                 "adjust": adjust,
                 "bars": records,
-                "provenance": capture_provenance(bars, market, code, adjust),
+                "provenance": provenance,
             }
         )
     return {"format": FORMAT, "series": series}

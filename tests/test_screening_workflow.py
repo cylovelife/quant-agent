@@ -134,3 +134,111 @@ def test_daily_screen_does_not_use_sealed_model_selection(monkeypatch):
     for market in ("cn", "etf"):
         info = workflow._screen_diagnostics({}, market, cfg, {}, True)
         assert "selection_error" not in info and info["selection_status"] == "observation_only"
+
+
+@pytest.mark.parametrize("anchored,missing", [(True, False), (False, False), (True, True)])
+def test_real_flow_etf_switch(tmp_path, monkeypatch, anchored, missing):
+    from quant_agent.application.investing.replay import load_inputs
+    from quant_agent.infrastructure.persistence.forward import read_journal
+
+    w = workflow
+    day = "2026-12-30"
+    stamp = datetime.fromisoformat(day + "T14:20:00+08:00")
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return stamp.astimezone(tz)
+
+    monkeypatch.setattr(w, "datetime", Clock)
+    monkeypatch.setattr("quant_agent.application.data_contracts.datetime", Clock)
+    monkeypatch.setattr("quant_agent.application.investing.forward._now", lambda: stamp)
+    monkeypatch.setattr(w, "completed_date", lambda: day if stamp.hour >= 16 else "2026-12-29")
+    monkeypatch.setattr(w, "ROOT", str(tmp_path))
+    state = tmp_path / "state"
+    monkeypatch.setattr(evaluation, "STATE", str(state))
+    cfg = {
+        "markets": ["etf"],
+        "filters": {"etf": {"min_price": 0.1}},
+        "kline_budget": {"etf": 2},
+        "backtest_top_n": 2,
+        "top_picks_per_market": 2,
+        "exit_model": {"enabled": False},
+        "model_select": {"enabled": False},
+    }
+    params = dict(
+        weights=dict(boll=0, rsi=0, macd=0, volume=1, trend=0, drawdown=0),
+        score_threshold=62.0,
+        backtest=dict(hold_days=1),
+    )
+    (tmp_path / "config.json").write_text("{}")
+    monkeypatch.setattr(w, "apply_runtime_config", lambda *_: None)
+    monkeypatch.setattr(w, "load_configs", lambda: (params, cfg))
+    monkeypatch.setattr(w, "log", lambda *_: None)
+    monkeypatch.setattr(w.store, "enabled", lambda: False)
+    monkeypatch.setattr(w.store, "record_health", lambda *a, **kw: None)
+    monkeypatch.setattr(w.dsbase, "sources_enabled", lambda: False)
+    monkeypatch.setattr(w.csc_source, "available", lambda: False)
+    monkeypatch.setattr(w.msel, "save_result", lambda *a: None)
+    monkeypatch.setattr(w.rpt, "generate_report", lambda *a, **k: ("file", "file"))
+    monkeypatch.setattr(w, "evaluate_previous", lambda *a, **kw: {})
+    monkeypatch.setattr(w, "update_weights", lambda *a, **kw: {"updated": False})
+
+    def daily(code, *args):
+        if missing and stamp.hour >= 16 and code == "512000":
+            return None
+        dates = pd.bdate_range(end=day, periods=120)
+        f = pd.DataFrame(
+            dict(date=dates, open=10.0, low=9.0, high=11.0, close=10.0, amount=0.0, volume=100.0)
+        )
+        f.attrs.update(adjust="qfq", source="test", fetched_at=stamp.isoformat())
+        return f
+
+    monkeypatch.setattr(w, "kline_fn", daily)
+
+    def board(*args, **kw):
+        primary = stamp.hour < 16
+        f = pd.DataFrame(
+            dict(
+                code=["512000", "512001"] if primary else ["516000", "516001"],
+                price=8.0,
+                amount=2e8,
+                pct=-1.0,
+                name="ETF",
+            )
+        )
+        f.attrs["source"] = "eastmoney_clist" if primary else "tencent_quote_list"
+        return f
+
+    monkeypatch.setattr(w.fetcher, "fetch_spot_list", board)
+    args = parse_args(["--mode", "short", "--market", "etf"])
+    if anchored:
+        w.run(args)
+        assert (state / "screening/anchors" / day / "etf.json").exists()
+        assert not (state / "forward_screening").exists()
+    stamp = datetime.fromisoformat(day + "T16:30:00+08:00")
+    w.run(args)
+    rec = json.loads((state / f"run_manifest_{day}.json").read_bytes())
+    s = rec["screening"]
+    assert s["version"] == "screen-v2"
+    new = s["markets"]["etf"]
+    ready = anchored and not missing
+    assert new["stability"]["mode"] == ("primary_fallback" if ready else "paused")
+    assert rec["forward"]["markets"]["etf"]["action"] == ("registered" if ready else "no_data")
+    assert rec["forward"]["markets"]["etf"]["errors"] == 0
+    picks = state / f"picks_v2_{day}.json"
+    assert picks.exists() == ready
+    if ready:
+        original = read_journal(state, "etf", day, day).registration
+        assert original["policy"]["pool_mode"] == "primary_fallback"
+        assert {r["code"] for r in original["rows"]} == {"512000", "512001"}
+        assert all(row["price"] == 10.0 for row in new["trace"])
+        assert all(row["amount"] is None for row in new["trace"])
+        assert len(new["selected_codes"]) == 2
+        w.run(args)
+        assert original == read_journal(state, "etf", day, day).registration
+    else:
+        assert new["selected_codes"] == [] and not (state / "forward_screening").exists()
+    contract = rec["data_health"]["_data_contract"]
+    pools, _ = load_inputs(tmp_path, contract, day, cfg, params)
+    assert pools["etf"].budgeted == new["budget_codes"]

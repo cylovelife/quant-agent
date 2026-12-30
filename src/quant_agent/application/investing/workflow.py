@@ -46,6 +46,7 @@ import quant_agent.infrastructure.persistence.phase_cache as pc  # noqa: E402
 import quant_agent.infrastructure.persistence.store as store  # noqa: E402
 import quant_agent.infrastructure.reporting.investment as rpt  # noqa: E402
 from quant_agent.application.data_contracts import freeze_data_contract  # noqa: E402
+from quant_agent.application.investing import screen_anchor, stable_pool
 from quant_agent.application.investing.cohorts import evaluate_cohorts
 from quant_agent.application.investing.evaluation import (
     evaluate_previous,
@@ -1169,22 +1170,15 @@ def run(args):
                 if mkt == "cn"
                 else fetcher.fetch_spot_list(mkt, pages=2)
             )
-            if spot.empty:
+            if spot.empty and mkt != "etf":
                 log(f"  {mkt} 快照为空，跳过")
                 continue
-            if mkt in SUPPORTED_MARKETS:
-                observed_universe[mkt] = spot["code"].astype(str).tolist()
-                universe_observation["markets"][mkt] = {
-                    "source": spot.attrs.get("source"),
-                    "observed_at": datetime.now().astimezone().isoformat(),
-                    "upstream_fetched_at": None,
-                    "published_at": None,
-                    "cache_possible": True,
-                }
-            summary[mkt] = market_summary(spot, mkt)
-            if mkt == "cn":
-                summary[mkt]["note"] = "跌幅榜Top400样本"
-            log(f"  快照 {len(spot)} 条; 上涨占比 {summary[mkt]['up_ratio']:.1%}")
+            observed_at = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat()
+            if not spot.empty:
+                summary[mkt] = market_summary(spot, mkt)
+                if mkt == "cn":
+                    summary[mkt]["note"] = "跌幅榜Top400样本"
+                log(f"  快照 {len(spot)} 条; 上涨占比 {summary[mkt]['up_ratio']:.1%}")
             budget = cfg["kline_budget"].get(mkt, 20)
             if args.quick:
                 budget = min(budget, 10)
@@ -1197,8 +1191,32 @@ def run(args):
                     log(f"    抓取K线 {i}/{n}（已 {time.time() - _t:.0f}s）")
 
             if mkt in SUPPORTED_MARKETS:
-                pool = screen_policy.rank_pool(spot, mkt, cfg, params, cached_kline, budget, _prog)
+                anchor = None
+                if after_close and not args.quick:
+                    anchor = screen_anchor.load_anchor(
+                        Path(ROOT) / "state", mkt, wall_day, cfg, params
+                    )
+                source = spot.attrs.get("source") if not spot.empty else "unavailable"
+                pool = stable_pool.build_pool(
+                    spot,
+                    mkt,
+                    cfg,
+                    params,
+                    cached_kline,
+                    budget,
+                    asof=signal_day,
+                    source=source,
+                    anchor=anchor,
+                    progress=_prog,
+                )
+                observed_universe[mkt] = pool.board.code.tolist()
+                universe_observation["markets"][mkt] = stable_pool.board_observation(
+                    pool, observed_at, spot, quick=args.quick
+                )
                 pools[mkt] = pool
+                if pool.stability["mode"] in ("primary_fallback", "paused"):
+                    summary[mkt] = stable_pool.fallback_summary(pool)
+                    log(f"  ETF 榜单保护 {pool.stability['mode']}，原始来源 {source}")
                 log(f"  粗筛 {len(pool.filtered)} 只，进入评分观察范围 {len(pool.rated)} 只")
                 continue
             cand = prefilter(spot, mkt, cfg)
@@ -1275,6 +1293,9 @@ def run(args):
                 atomic_json(
                     Path(ROOT) / "state" / "screening" / (screening["record_id"] + ".json"),
                     screening,
+                )
+                screen_anchor.publish_anchors(
+                    Path(ROOT) / "state", screening, data_context, cfg, params, quick=args.quick
                 )
         if SUPPORTED_MARKETS.intersection(markets):
             # Freeze before the current screen is enriched with retrospective metrics.

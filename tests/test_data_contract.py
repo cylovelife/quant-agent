@@ -84,6 +84,74 @@ def test_query_and_snapshot_preserve_acquisition_without_inventing_publication(d
     assert restored.attrs["data_provenance"] == provenance
 
 
+def test_frozen_live_and_cached_bars_rebuild_the_same_admission(frame, tmp_path):
+    from quant_agent.application.data_contracts import freeze_data_contract
+    from quant_agent.domain.market.quality import build_data_contract, capture_provenance
+    from quant_agent.infrastructure.persistence.snapshots import price_dataset_id
+
+    ref = ("etf", "510300", "qfq")
+    key = ("cn", "000001", "qfq")
+    live = frame.drop(columns="src")
+    live.attrs.update(adjust="qfq", source="live", fetched_at="2026-10-26T18:00:00+08:00")
+    # load_kline hides source and timestamp columns but retains their per-date values.
+    frame["fetched_at"] = "2026-10-26 17:00:00"
+    frame.loc[99, ["src", "fetched_at"]] = ["other", "2026-10-26 18:00:00"]
+    cached = frame.drop(columns=["src", "fetched_at"])
+    cached.attrs["data_provenance"] = capture_provenance(frame, *key)
+    cached.attrs.update(source="not-a-row", fetched_at="not-a-timestamp")
+    universe = {"cn": ["000001"], "etf": ["510300"]}
+    context = freeze_data_contract({ref: live, key: cached}, universe, "2026-10-26", str(tmp_path))
+    restored = read_snapshot(context["snapshot_path"], expected_id=context["snapshot_id"])
+    rebuilt = build_data_contract(restored, universe, "2026-10-26")
+    assert rebuilt["series"]["cn:000001"]["new_signal_allowed"]
+    assert rebuilt["series"] == context["series"]
+    assert restored[ref].src.unique().tolist() == ["live"]
+    assert restored[key].src.tolist() == frame.src.tolist()
+    assert price_dataset_id(restored) == context["price_dataset_id"]
+    assert publish_snapshot(restored, tmp_path / "snapshots").name == context["snapshot_id"]
+    assert "src" not in live and "src" not in cached
+
+
+@pytest.mark.parametrize("missing", ["src", "fetched_at"])
+def test_snapshot_keeps_explicit_row_gaps_even_when_attrs_are_populated(frame, tmp_path, missing):
+    from quant_agent.domain.market.quality import build_data_contract, capture_provenance
+
+    key = ("cn", "000001", "qfq")
+    frame.attrs.update(source="default", fetched_at="2026-10-26T18:00:00+08:00")
+    frame["fetched_at"] = "2026-10-26 17:00:00"
+    frame.loc[57, missing] = None
+    original = capture_provenance(frame, *key)
+    snapshot = publish_snapshot({key: frame}, tmp_path)
+    restored = read_snapshot(snapshot)
+    assert restored[key].attrs["data_provenance"] == original
+    check = build_data_contract(restored, {"cn": ["000001"]}, "2026-10-26")["series"]["cn:000001"]
+    assert "acquisition_provenance_incomplete" in check["issues"]
+    assert not check["new_signal_allowed"]
+
+
+def test_missing_source_snapshot_stays_readable_but_cannot_be_upgraded_in_place(frame, tmp_path):
+    from quant_agent.domain.market.quality import build_data_contract
+    from quant_agent.infrastructure.persistence.snapshots import price_dataset_id
+
+    key = ("cn", "000001", "qfq")
+    frame = frame.drop(columns="src")
+    frame.attrs.update(fetched_at="2026-10-26T18:00:00+08:00")
+    original = publish_snapshot({key: frame}, tmp_path)
+    prior_bytes = (original / "bars.json").read_bytes()
+    frame.attrs.update(source="verified")
+    verified = publish_snapshot({key: frame}, tmp_path)
+    assert original != verified
+    before = read_snapshot(original)
+    assert (original / "bars.json").read_bytes() == prior_bytes
+    assert price_dataset_id(before) == price_dataset_id(read_snapshot(verified))
+    contract = build_data_contract(before, {"cn": ["000001"]}, "2026-10-26")
+    assert not contract["series"]["cn:000001"]["new_signal_allowed"]
+    assert sync_snapshot(original, tmp_path / "mirror").name == original.name
+    frame.attrs.update(adjust="raw")
+    with pytest.raises(ValueError, match="adjustment"):
+        publish_snapshot({key: frame}, tmp_path)
+
+
 def test_refetch_is_provenance_update_not_price_revision_or_new_sample(db, tmp_path):
     params = json.loads((ROOT / "params/params.json").read_text())
     args = (db, {"cn": ["000001"]}, params, tmp_path / "research")

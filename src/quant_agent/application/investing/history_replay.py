@@ -13,7 +13,13 @@ from pandas.errors import DatabaseError
 
 from quant_agent.application.investing import replay
 from quant_agent.application.investing.cohorts import Key, _day, _mean, _Outcome, _read_feedback
-from quant_agent.application.investing.selection import MIN_HISTORY, Bars, RatedPool, admission
+from quant_agent.application.investing.selection import (
+    MIN_HISTORY,
+    Bars,
+    RatedPool,
+    admission,
+    stability_for,
+)
 from quant_agent.domain.trading.labels import LABEL_VERSION, SUPPORTED_MARKETS, LabelSpec
 
 
@@ -22,7 +28,14 @@ def legacy_candidates(
 ) -> list[tuple[str, float]]:
     """Former order: cap the backtest, require enough bars, cap slots, then veto data."""
     ranked = []
-    for row in pool.rated.head(cfg["backtest_top_n"]).itertuples():
+    plan = stability_for(pool, contract)
+    if plan.get("mode") == "paused":
+        return []
+    rated = pool.rated
+    if plan and not rated.empty:
+        omitted = set(plan["extra_codes"]) | set(plan["excluded"])
+        rated = rated[~rated.code.isin(omitted)]
+    for row in rated.head(cfg["backtest_top_n"]).itertuples():
         frame = bars.get((pool.market, row.code))
         if frame is not None and len(frame) >= MIN_HISTORY:
             ranked.append((row.code, row.score))
